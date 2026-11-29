@@ -1,7 +1,7 @@
 ---
 title: Phone companion and device acknowledgment
 aliases: [iPhone companion, personal Umpi app, SwiftUI, AlarmKit, device alarms, Mac app, floating chat]
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Phone companion and device acknowledgment
@@ -10,7 +10,7 @@ updated: 2026-11-29
 
 ### Implemented companion
 
-`ios/` contains a native SwiftUI app and a WidgetKit Live Activity extension. The app has Workflows, Activity, and Settings tabs, scoped pairing, dynamic native forms and actions, protected command review, durable local drafts/outbox, AlarmKit alarms, and local notifications. The coordinator stores companion records in application tables in its existing Durable Object SQLite database. This code is implemented; deployment, private signing, and physical-device delivery are separate operating steps. A [Mac app](#mac-app) is built from the same sources.
+`ios/` contains a native SwiftUI app (`ios/Umpi`) and a WidgetKit extension (`ios/UmpiWidgets`: the task Live Activity, the home and lock-screen widgets, and the "Talk to Umpi" control). The app has Chat, Today, Work, and Settings tabs, scoped pairing, dynamic native forms and actions, protected command review, durable local drafts/outbox, AlarmKit alarms, and local notifications. The coordinator stores companion records in application tables in its existing Durable Object SQLite database. This code is implemented; deployment, private signing, and physical-device delivery are separate operating steps. A [Mac app](#mac-app) is built from the same sources.
 
 The companion is separate from any external caller or voice system. Calls are not a prerequisite; any later voice work must meet the [voice retention criteria](../concepts/interaction-quality.md#voice-retention-criteria).
 
@@ -211,6 +211,7 @@ The agent tools are `read_companion_state`, `update_companion`, and `request_dev
 | `GET /api/device/chat` | Device credential; shared conversation history by position |
 | `GET /api/device/chat/socket` | Device credential; WebSocket that announces new positions and carries spoken replies as they are written |
 | `GET`, `PUT /api/device/chat/settings` | Device credential; `{expectedVersion, notify}` |
+| `POST /api/device/chat/test-alert` | Device credential; no body. Adds a test message to the app's chat only (never Telegram) and sends its alert, so the owner can check push before using `notify: app`; returns `{seq}` |
 | `GET`, `PUT /api/device/speech-words` | Device credential; `{expectedVersion, words}`, returns `{words, version}`; 409 when the list changed since that version |
 | `POST /api/device/chat/press` | Device credential; `{seq, data}` presses a button on a chat message |
 | `GET /api/device/memory/reviews` | Device credential; memory updates waiting for the owner and the latest decided ones, with status and changed lines |
@@ -261,7 +262,7 @@ The runtime's extension boundary is a capability descriptor and a dispatch/resul
 
 The app advertises only implemented capabilities, with explicit availability and permission status for that device. Availability can change after discovery; dispatch must recheck support and permission. An unsupported or unpermitted action stays unavailable, with a truthful reason. Do not install fake adapters, claim a future integration works, or route an unsupported request through arbitrary app control.
 
-Task status, pending decisions, native device-action outcomes, and task Live Activities are implemented surfaces. Share-sheet capture, App Intents/Shortcuts, ordinary home-screen widgets, and other-app adapters remain candidates, not advertised capabilities. Core memory and executor behavior remain specified in their existing subsystem pages.
+Task status, pending decisions, native device-action outcomes, and task Live Activities are implemented surfaces. So are the [launcher widgets and the capture control](#widgets-and-quick-capture) and the "Talk to Umpi" App Shortcut (`TalkToUmpiIntent`, which only opens [voice mode](#voice-mode)). These intents open Umpi; they do not run device effects or reach other apps. Share-sheet capture, further App Intents, and other-app adapters remain candidates, not advertised capabilities. Core memory and executor behavior remain specified in their existing subsystem pages.
 
 ### Personal distribution and public-source safety
 
@@ -296,3 +297,4 @@ Real-device signing, APNs delivery, alarm ringing, and lock-screen Live Activity
 - 2026-11-05: Gave the Mac app Mac layouts (section titles, grouped forms at a readable width, Mac buttons), drag and drop of attachments, ⌘1–⌘4 and ⌘N, a macOS-shaped icon, and solid panel controls. The app and the Mac now show the connection only when it is down.
 - 2026-11-23: Every card's buttons work in the app without Telegram, and memory updates are a card in the chat and in Work that shows the changed lines.
 - 2026-11-23: Cut the apps' idle traffic. A sync cycle was five requests on the phone (three unchanged registrations, the whole state, the widget content) and each registration woke the coordinator; it is now one small state request by revision. Local state is two files, so the outbox and drafts are saved at once and the snapshot copy off the main thread.
+- 2026-11-30: Aligned `Current` with the code: the app has Chat, Today, Work, and Settings tabs; the launcher widgets, the capture control, and the Talk App Shortcut are implemented, not candidates.

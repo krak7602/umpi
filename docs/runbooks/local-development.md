@@ -1,7 +1,7 @@
 ---
 title: Development and operation
 aliases: [setup, startup, local assistant, executor recovery, hosted deployment, Gmail follow-through]
-updated: 2026-11-29
+updated: 2026-11-30
 ---
 
 # Development and operation
@@ -80,7 +80,7 @@ For isolated verification, `dev` accepts `--state-dir PATH`, `--config PATH`, `-
 
 ### Use the local control API
 
-There is no separate desktop chat UI in this repository. Telegram supplies desktop/phone chat for the deployed installation; the protected control API also supports isolated local operation.
+The repository has a native chat app for the phone and for the Mac (`ios/Umpi` and `ios/UmpiMac`; see [native development](#native-app-development) and the [Mac app](../subsystems/phone-companion.md#mac-app)). Both pair as devices and use the device routes, not the control API below. Telegram is the other chat door for the deployed installation. The protected control API also supports isolated local operation.
 
 This example creates a real text reminder. It reads the token from the local file without placing it in the process arguments:
 
@@ -856,3 +856,4 @@ Publish reviewed Git content, not an archive of the working directory: ignored l
 - 2026-10-21: Added the obsy vault configuration and switch procedure, then removed the Obsidian Headless client and container provisioning steps.
 - 2026-10-22: Added the Aside context lane operation.
 - 2026-10-22: Added the optional API-key fallback secret and failure causes in status.
+- 2026-11-30: Corrected the chat section: the repository has native apps for the phone and the Mac, not only Telegram and the control API.

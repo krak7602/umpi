@@ -1,7 +1,7 @@
 ---
 title: Assistant core verification
 aliases: [real model smoke, coordinator restart verification, subscription transport evidence]
-updated: 2026-11-23
+updated: 2026-11-30
 ---
 
 # Assistant core verification
@@ -104,7 +104,7 @@ Synthetic and bounded provider-backed scenarios exercised:
 - Interrupted post-write synchronization retained for explicit reconciliation.
 - Fresh scratch restore, acknowledged Headless Sync, checkpoint integrity, and container stop.
 
-An acknowledged sync is evidence for the client operation, not phone-side receipt or cross-device compare-and-swap. The pinned Headless client has documented concurrent deletion/clearing limits.
+An acknowledged sync is evidence for the client operation, not phone-side receipt or cross-device compare-and-swap. The pinned Headless client has documented concurrent deletion/clearing limits. This adapter was retired on 2026-10-21, when daily notes moved to the obsy vault over an R2 binding; the compare-and-swap write and conflict checks above still apply to that path, and the Headless-specific evidence is historical.
 
 ### Coding-task verification
 
@@ -174,7 +174,7 @@ Before publication:
 - Generated icon assets contained no checked owner marker.
 - Git had no prior commits, refs, reflog entries, or public history to scrub.
 
-The root MIT license covers project-authored work only. MPL-2.0 Public Suffix List files and the separately distributed `UNLICENSED` Obsidian Headless dependency are identified in [third-party notices](../../THIRD_PARTY_NOTICES.md).
+The root MIT license covers project-authored work only. MPL-2.0 Public Suffix List files are identified in [third-party notices](../../THIRD_PARTY_NOTICES.md). The `UNLICENSED` Obsidian Headless dependency that an earlier version of this entry named was removed with the Headless adapter on 2026-10-21.
 
 ### Model provider verification
 
@@ -204,7 +204,7 @@ Unit tests cover fact merging and expiry, owner corrections, rejected facts, fac
 
 ### Daily-note workspace failure
 
-On 2026-10-19 the 02:30 preparation and a manual retry both reported the private note workspace as unavailable. The situation record held an Obsidian Sync renewal failure from 2026-10-18. After the owner restored billing, a manual preparation synced the same evening. The failure mode is an external subscription, not a code defect.
+On 2026-10-19 the 02:30 preparation and a manual retry both reported the private note workspace as unavailable. The situation record held an Obsidian Sync renewal failure from 2026-10-18. After the owner restored billing, a manual preparation synced the same evening. The failure mode is an external subscription, not a code defect. Daily notes have used the obsy vault, with no sync subscription in the write path, since 2026-10-21.
 
 ### Web watch verification
 
@@ -246,3 +246,4 @@ Not established by the current evidence:
 - 2026-10-19: Traced daily-note failures to a lapsed Obsidian Sync subscription.
 - 2026-11-23: Added authority tests, the capability manifest with a prompt-size limit, and the authority mutation check.
 - 2026-11-23: Added hosted evidence for live page reads and web watches.
+- 2026-11-30: Marked the Headless Sync and Obsidian Headless evidence as retired by the obsy vault move, and corrected the license note.
