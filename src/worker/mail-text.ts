@@ -4,7 +4,10 @@ import { convert } from "html-to-text";
 const FOOTER_START = /unsubscribe|you('re| are)? receiv(ed|ing) this|this (e-?mail|message) (was|is) (sent|intended)|manage (your )?(email )?(preferences|notifications|subscriptions)|update your (email )?preferences|privacy policy|all rights reserved|©\s?\d{4}|copyright \d{4}|registered office|corporate identity number|\bcin:/i;
 const INVISIBLE = /[​-‍­͏⁠﻿]/g;
 /** Where an earlier message is quoted below a reply. Forwarded messages are kept: their content is the point. */
-const QUOTE_HEADER = /^(on\s.{4,200}\swrote:?|-{2,}\s*original message\s*-{2,}|from:\s.+\s(sent|date):\s.+|_{8,})$/i;
+const QUOTE_HEADER = /^(on\s.{4,200}\swrote:?|-{2,}\s*original message\s*-{2,}|from:\s.+\s(sent|date):\s.+)$/i;
+/** Outlook puts a rule of underscores above its quoted header. A rule alone is layout, as in receipts and alerts. */
+const OUTLOOK_RULE = /^_{8,}$/;
+const OUTLOOK_HEADER = /^(from|sent|date):\s/i;
 const SIGNATURE = /^(--|sent from my \w+.*|get outlook for \w+.*)$/i;
 
 /** Email layout tables become lines, not Markdown table rows; links keep their text but drop tracking URLs. */
@@ -28,7 +31,8 @@ function withoutQuotedReply(text: string): string {
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!.trim();
     // Gmail often wraps the "On ... wrote:" header across two lines.
-    const header = QUOTE_HEADER.test(line) || (/^on\s/i.test(line) && QUOTE_HEADER.test(`${line} ${lines[index + 1]?.trim() ?? ""}`));
+    const header = QUOTE_HEADER.test(line) || (/^on\s/i.test(line) && QUOTE_HEADER.test(`${line} ${lines[index + 1]?.trim() ?? ""}`))
+      || (OUTLOOK_RULE.test(line) && OUTLOOK_HEADER.test(lines.slice(index + 1).find(next => next.trim())?.trim() ?? ""));
     if (kept.some(Boolean) && (header || SIGNATURE.test(line))) break;
     if (line.startsWith(">")) continue;
     kept.push(lines[index]!);

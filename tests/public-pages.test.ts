@@ -117,3 +117,10 @@ test("each request has independent consumable response state", async () => {
     assert.equal(await second.text(), expected);
   }
 });
+
+test("the public pages describe notes kept in the owner's own vault storage, not the Obsidian Sync service", async () => {
+  const text = (await Promise.all(paths.map(path => response(path).text()))).join("\n");
+  assert.doesNotMatch(text, /through Obsidian Sync|normal Sync behavior|Obsidian Sync and offline/);
+  assert.match(text, /private Cloudflare R2 storage, as an ordered log of note changes/);
+  assert.match(text, /does not use the Obsidian Sync service/);
+});

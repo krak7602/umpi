@@ -2,6 +2,7 @@ import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { InputError } from "../shared/protocol.js";
 import { StateError, type Channel, type Database, type Store, type TelegramMarkup } from "./store.js";
+import { unseen } from "./t3-actions.js";
 import { normalizeWebUrl, type WebSeenStore } from "./web-search.js";
 import { WATCH_LIMITS, type WatchInput, type WebWatcher } from "./web-watch.js";
 
@@ -34,6 +35,8 @@ export interface WebRequest {
 
 const PREFIX = "wr:";
 const REQUEST_HOURS = 24, MAX_PENDING = 5;
+/** Decided requests are kept this long for status, then removed. */
+const KEEP_DAYS = 30;
 export const CARD_URL_CHARS = 300;
 const CARD_LIMIT = 3_500;
 
@@ -79,17 +82,35 @@ export class WebRequests {
   }
   private save(request: WebRequest): void { this.db.all("UPDATE umpi_web_requests SET data=? WHERE id=?", JSON.stringify(request), request.id); }
   private expire(request: WebRequest): WebRequest {
-    if (request.status === "pending" && this.now() - Date.parse(request.createdAt) > REQUEST_HOURS * 3_600_000) { request.status = "expired"; request.decidedAt = this.iso(); this.save(request); }
+    // It ended when its 24 hours ran out, not when it was next looked at.
+    if (request.status === "pending" && this.now() - Date.parse(request.createdAt) > REQUEST_HOURS * 3_600_000) { request.status = "expired"; request.decidedAt = new Date(Date.parse(request.createdAt) + REQUEST_HOURS * 3_600_000).toISOString(); this.save(request); }
     return request;
   }
   pending(): WebRequest[] {
     return this.db.all<{ data: string }>("SELECT data FROM umpi_web_requests").map(row => this.expire(JSON.parse(row.data) as WebRequest)).filter(request => request.status === "pending");
   }
   request(id: string): WebRequest | undefined { const found = this.row(id); return found ? this.expire(found) : undefined; }
+  /** Removes requests decided more than `KEEP_DAYS` ago whose cards can no longer be pressed. */
+  prune(): number {
+    const before = new Date(this.now() - KEEP_DAYS * 86_400_000).toISOString();
+    const where = "json_extract(data,'$.status')<>'pending' AND json_extract(data,'$.decidedAt') < ? AND (json_extract(data,'$.status') IN ('approved','declined') OR json_extract(data,'$.buttonsCleared')=1)";
+    const old = this.db.all<{ id: string }>(`SELECT id FROM umpi_web_requests WHERE ${where}`, before);
+    if (old.length) this.db.all(`DELETE FROM umpi_web_requests WHERE ${where}`, before);
+    return old.length;
+  }
 
   /** Stores a request and sends its card. `urls` are in comparison form; `composed` names those Umpi wrote. */
   ask(input: { kind: WebRequest["kind"]; sessionId: string; urls: string[]; composed: string[]; why?: string; watch?: WatchInput }): WebRequest {
     for (const url of input.urls) if (url.length > CARD_URL_CHARS) throw new InputError(`An address of more than ${CARD_URL_CHARS} characters cannot be shown on a card. Ask the owner to paste that link.`);
+    // The owner must see on the card exactly what they approve: no hidden, reordering, or invisible characters.
+    if (input.why !== undefined) unseen(input.why, "reason");
+    if (input.watch) {
+      const watch = input.watch;
+      unseen(watch.title, "watch title"); unseen(watch.condition, "condition"); unseen(watch.lookFor, "lookFor");
+      for (const phrase of watch.requires ?? []) unseen(phrase, "required phrase");
+      if (watch.number) unseen(watch.number.what, "number");
+    }
+    this.prune();
     if (this.pending().length >= MAX_PENDING) throw new StateError(409, `${MAX_PENDING} web requests already wait for the owner. Do not ask again; tell the owner they are waiting.`);
     const why = input.why?.replace(/\s+/g, " ").trim().slice(0, 300);
     const request: WebRequest = { id: `wr-${crypto.randomUUID().slice(0, 12)}`, kind: input.kind, sessionId: input.sessionId, channel: this.owner.channelForSession(input.sessionId),
@@ -167,6 +188,7 @@ export class WebRequests {
    */
   sweep(): number {
     let cleared = 0;
+    this.prune();
     for (const row of this.db.all<{ data: string }>("SELECT data FROM umpi_web_requests")) {
       const request = this.expire(JSON.parse(row.data) as WebRequest);
       if (request.status === "pending" && !this.shown(request)) {

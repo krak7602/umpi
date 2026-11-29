@@ -151,13 +151,16 @@ test("a watch ends at its end date and says so; a spent web budget is an unknown
   assert.match(poor.watcher.watch(other)!.last!.why, /web budget is used/);
 });
 
-test("without decision models, required phrases on the page are reported as unjudged, and other watches stay unknown", async t => {
+test("without decision models, a watch is never met: it stays active and checks again", async t => {
   const s = setup(t, { ai: false });
   const id = await created(s);
   s.world.page = "Harbour Screens. Glass Tide 7:00 PM.";
   s.advance(60); await s.watcher.drive();
-  assert.equal(s.watcher.watch(id)!.status, "met");
-  assert.match(s.notices[0]!.text, /The page now mentions "Glass Tide"\. No model judged this check, so read the page yourself\./);
+  assert.equal(s.watcher.watch(id)!.status, "active");
+  assert.equal(s.watcher.watch(id)!.last!.outcome, "unknown");
+  assert.match(s.watcher.watch(id)!.last!.why, /The page now mentions "Glass Tide", but no model could judge the condition/);
+  assert.ok(!s.notices.some(notice => /Watch met|met:/i.test(notice.text)), "no met notice without a judgment");
+  assert.equal(s.watcher.nextDue(), s.now() + 60 * 60_000, "the next check is still planned");
 
   const plain = setup(t, { ai: false });
   await assert.rejects(plain.watcher.create({ ...LISTING, requires: [] }), /first live check failed\. The decision models were not available/);
@@ -205,4 +208,19 @@ test("the tools take only URLs the conversation has seen or the owner wrote, and
   assert.equal(checked.watch.checks, 2);
   assert.equal((JSON.parse((await run("cancel_web_watch", { id: made.watch.id })).value) as { watch: { status: string } }).watch.status, "cancelled");
   assert.match((await run("list_web_watches", {}, "review")).value, /owner's own conversation/);
+});
+
+test("the judgment sees the page's full content as well as its excerpts", async t => {
+  const db = database(t), asked: string[] = [];
+  const decisions = new Decisions(db, { async run(_model: string, input: unknown) {
+    asked.push(JSON.stringify(input));
+    return { answers: { met: { noul: 0.05 } }, usage: { input_tokens: 100 } };
+  } }, () => 1_000);
+  const fetcher = (async () => Response.json({ results: [{ url: PAGE, title: "Harbour Screens", excerpts: ["Now showing: Paper Lanterns."],
+    full_content: "Now showing: Paper Lanterns.\nComing soon: Glass Tide, from 18 December.", acquired_at: "2026-11-02T00:00:00Z" }], errors: [] })) as unknown as typeof fetch;
+  const watcher = new WebWatcher(db, decisions, { key: () => "test-parallel-key", usage: new WebUsageStore(db, () => 4_500), fetch: fetcher }, { notice: () => {} });
+  const check = await watcher.check({ ...LISTING, requires: [], number: undefined } as never);
+  assert.equal(check.outcome, "not_met");
+  assert.match(asked[0]!, /Paper Lanterns/);
+  assert.match(asked[0]!, /Coming soon: Glass Tide, from 18 December/);
 });

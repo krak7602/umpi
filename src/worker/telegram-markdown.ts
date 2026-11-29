@@ -73,7 +73,8 @@ function inline(tokens: Token[], buffer: RenderBuffer): void {
         break;
       }
       case "br": append(buffer, "\n"); break;
-      case "checkbox": append(buffer, (token as Tokens.Checkbox).checked ? "[x] " : "[ ] "); break;
+      // A task item's box is drawn once, by the list; marked also puts it inside the item's first paragraph.
+      case "checkbox": break;
       case "html": append(buffer, value(token)); break;
       default: {
         const nested = children(token);
@@ -110,15 +111,17 @@ function blocks(tokens: Token[], buffer: RenderBuffer, compact = false): void {
     switch (token.type) {
       case "space":
       case "def":
+      case "checkbox":
         break;
+      // Inside a list item, consecutive paragraphs and a nested list still start on their own line.
       case "paragraph":
         inline(children(token), buffer);
-        if (!compact) newlines(buffer, 2);
+        newlines(buffer, compact ? 1 : 2);
         break;
       case "text": {
         const nested = children(token);
         if (nested.length) inline(nested, buffer); else append(buffer, value(token));
-        if (!compact) newlines(buffer, 1);
+        newlines(buffer, 1);
         break;
       }
       case "heading":

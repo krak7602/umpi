@@ -95,7 +95,9 @@ export function widgetStamp(parts: { chosen: string | null; actions: readonly st
 export function openTasks(text: string | null): string[] {
   // Widgets show plain text: Markdown marks such as backticks, emphasis, highlights, and wiki-link brackets are removed.
   const plain = (task: string) => task.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, target: string, alias?: string) => alias ?? target).replace(/==|[`*_~]/g, "").trim();
-  return (text ?? "").split("\n").map(line => /^\s*[-*+] \[ \] (.+)$/.exec(line)?.[1]).filter((task): task is string => !!task).map(plain).filter(Boolean);
+  // Planner markers (<!-- umpi-plan:... -->) and other comments are not task text, and "\r" ends no line on a phone.
+  return (text ?? "").split(/\r?\n/).map(line => /^\s*[-*+] \[ \] (.+)$/.exec(line.replace(/\r/g, ""))?.[1]).filter((task): task is string => !!task)
+    .map(task => task.replace(/<!--.*?-->/g, "")).map(plain).filter(Boolean);
 }
 
 export function widgetTools(store: WidgetStore, wake: () => Promise<void>): ToolRegistration[] {

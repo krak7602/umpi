@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { calendarCredentialStatus, loginCalendar } from "../src/cli/calendar.js";
-import { CALENDAR_SCOPES, readCalendarDay } from "../src/worker/calendar.js";
+import { CALENDAR_SCOPES, PRIVATE_DETAILS_ISSUE, readCalendarDay, readCalendarDays } from "../src/worker/calendar.js";
+import { readCalendarRange } from "../src/worker/situation-tools.js";
 
 const credentials = { clientId: "synthetic-client", clientSecret: "synthetic-secret", refreshToken: "synthetic-refresh" };
 const credentialJson = JSON.stringify(credentials);
@@ -212,6 +213,48 @@ test("private details, malformed events and downgraded access all report missing
   assert.ok(result.issues.some(issue => /private/.test(issue)));
   const downgraded = await readCalendarDay(credentialJson, day, "UTC", now, calendarTransport(url => url.pathname.endsWith("calendarList") ? { items: [primary] } : { accessRole: "freeBusyReader", items: [] }));
   assert.equal(downgraded.coverage, "unavailable");
+});
+
+test("a zero-duration event is valid; an end before the start is not", async () => {
+  const result = await readCalendarDay(credentialJson, day, "UTC", now, calendarTransport(url => url.pathname.endsWith("calendarList") ? { items: [primary] } : { items: [
+    { ...event, id: "synthetic-deadline", summary: "Synthetic deadline", start: { dateTime: "2026-03-08T15:00:00Z" }, end: { dateTime: "2026-03-08T15:00:00Z" } },
+    { ...event, id: "synthetic-backwards", start: { dateTime: "2026-03-08T15:00:00Z" }, end: { dateTime: "2026-03-08T14:00:00Z" } },
+  ] }));
+  assert.deepEqual(result.events.map(item => item.title), ["Synthetic deadline"]);
+  assert.equal(result.coverage, "partial", "the backwards event is still a reported gap");
+});
+
+test("a range read refreshes once, lists once, queries each calendar once, and splits days locally", async () => {
+  const counts = { token: 0, list: 0, events: [] as string[] };
+  const base = calendarTransport(url => {
+    if (url.pathname.endsWith("calendarList")) { counts.list++; return { items: [primary, { id: "synthetic-shared", selected: true, accessRole: "reader" }] }; }
+    counts.events.push(`${url.pathname}|${url.searchParams.get("timeMin")}|${url.searchParams.get("timeMax")}`);
+    if (url.pathname.includes("synthetic-shared")) return { accessRole: "reader", items: [
+      { ...event, id: "synthetic-private", visibility: "private", summary: undefined, start: { dateTime: "2026-03-10T09:00:00Z" }, end: { dateTime: "2026-03-10T10:00:00Z" } },
+    ] };
+    return { items: [
+      { ...event, id: "synthetic-day-one", summary: "Day one", start: { dateTime: "2026-03-08T09:00:00Z" }, end: { dateTime: "2026-03-08T10:00:00Z" } },
+      { ...event, id: "synthetic-overnight", summary: "Overnight", start: { dateTime: "2026-03-08T23:00:00Z" }, end: { dateTime: "2026-03-09T01:00:00Z" } },
+      { id: "synthetic-trip", summary: "Trip", status: "confirmed", start: { date: "2026-03-09" }, end: { date: "2026-03-11" } },
+    ] };
+  });
+  const transport: typeof fetch = async (input, init) => { if (new URL(String(input)).hostname === "oauth2.googleapis.com") counts.token++; return base(input, init); };
+  const days = await readCalendarDays(credentialJson, day, 14, "UTC", now, transport);
+  assert.equal(counts.token, 1);
+  assert.equal(counts.list, 1);
+  assert.deepEqual(counts.events, [
+    "/calendar/v3/calendars/synthetic-primary/events|2026-03-08T00:00:00Z|2026-03-22T00:00:00Z",
+    "/calendar/v3/calendars/synthetic-shared/events|2026-03-08T00:00:00Z|2026-03-22T00:00:00Z",
+  ]);
+  assert.equal(days.length, 14);
+  assert.deepEqual(days.slice(0, 4).map(snapshot => snapshot.events.map(item => item.title)), [["Day one", "Overnight"], ["Overnight", "Trip"], ["Trip", "Busy (details unavailable)"], []]);
+  // A hidden event affects only its own day.
+  assert.deepEqual(days.map(snapshot => snapshot.coverage).slice(0, 4), ["complete", "complete", "partial", "complete"]);
+  assert.deepEqual(days[2]!.issues, [PRIVATE_DETAILS_ISSUE]);
+  const range = await readCalendarRange(credentialJson, day, 3, "UTC", now, transport) as { days: { day: string }[] };
+  assert.deepEqual(range.days.map(item => item.day), ["2026-03-08", "2026-03-09", "2026-03-10"]);
+  const missing = await readCalendarRange(undefined, day, 3, "UTC", now, transport) as { days: { coverage: string }[] };
+  assert.deepEqual(missing.days.map(item => item.coverage), ["unavailable"], "missing authorization is said once");
 });
 
 async function loginFixture(t: TestContext) {

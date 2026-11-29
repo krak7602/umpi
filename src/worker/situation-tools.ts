@@ -2,7 +2,7 @@ import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { planningDay, shiftPlanningDay } from "../shared/daily-planning.js";
 import { InputError, record } from "../shared/protocol.js";
-import { readCalendarDay } from "./calendar.js";
+import { readCalendarDays } from "./calendar.js";
 import { SITUATION_KINDS, SituationStore, type SituationKind } from "./situation-store.js";
 import { StateError, type Store } from "./store.js";
 
@@ -24,16 +24,17 @@ function foreground(owner: Store, conversationId: string): void {
   if (owner.isBackgroundSession(conversationId)) throw new StateError(403, "Situation and calendar lookups are for the owner's own conversation; background reviews use their scoped inputs");
 }
 
-/** Compact calendar days for chat. Coverage gaps stay explicit rather than looking like a free day. */
-export async function readCalendarRange(credentials: string | undefined, start: string, days: number, timezone: string): Promise<object> {
-  const result: object[] = [];
-  for (let offset = 0; offset < days; offset++) {
-    const day = shiftPlanningDay(start, offset), snapshot = await readCalendarDay(credentials, day, timezone);
-    result.push({ day, coverage: snapshot.coverage, ...(snapshot.issues.length ? { issues: snapshot.issues } : {}),
-      events: snapshot.events.map(({ id, title, start: from, end, allDay, status }) => ({ id, title, start: from, end, ...(allDay ? { allDay } : {}), ...(status === "tentative" ? { tentative: true } : {}) })) });
-    if (snapshot.coverage === "unavailable" && offset === 0 && snapshot.issues.some(issue => /authorization/i.test(issue))) break;
-  }
-  return { timezone, days: result };
+/**
+ * Compact calendar days for chat. Coverage gaps stay explicit rather than looking like a free day.
+ * One refresh, one calendar list, and one query per calendar cover the whole range.
+ */
+export async function readCalendarRange(credentials: string | undefined, start: string, days: number, timezone: string, now = Date.now(), fetcher: typeof fetch = fetch): Promise<object> {
+  const snapshots = await readCalendarDays(credentials, start, days, timezone, now, fetcher);
+  // Missing authorization is the same for every day; one day says so without repeating it.
+  const first = snapshots[0];
+  const shown = first && first.coverage === "unavailable" && first.issues.some(issue => /authorization/i.test(issue)) ? [first] : snapshots;
+  return { timezone, days: shown.map(snapshot => ({ day: snapshot.day, coverage: snapshot.coverage, ...(snapshot.issues.length ? { issues: snapshot.issues } : {}),
+    events: snapshot.events.map(({ id, title, start: from, end, allDay, status }) => ({ id, title, start: from, end, ...(allDay ? { allDay } : {}), ...(status === "tentative" ? { tentative: true } : {}) })) })) };
 }
 
 export function situationTools(owner: Store, situation: SituationStore, calendarCredentials: () => string | undefined): ToolRegistration[] {

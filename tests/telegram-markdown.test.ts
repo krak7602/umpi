@@ -51,3 +51,17 @@ const value = 1;
   assert.equal(rendered.text.slice(pre.offset, pre.offset + pre.length), "const value = 1;");
   assert.equal(rendered.entities.some(entity => entity.type === "text_link" && entity.url.startsWith("javascript:")), false);
 });
+
+test("task items show one box, and paragraphs inside a list item stay apart", () => {
+  assert.equal(renderTelegramMarkdown("- [ ] Buy oats\n- [x] Water the ferns").text, "• [ ] Buy oats\n• [x] Water the ferns");
+  assert.equal(renderTelegramMarkdown("- First thought\n\n  Second thought\n- Next item").text, "• First thought\nSecond thought\n• Next item");
+  assert.equal(renderTelegramMarkdown("- Outer\n  - Inner\n- Last").text, "• Outer\n• Inner\n• Last");
+});
+
+test("code spans, escapes, and autolinks keep their characters exactly", () => {
+  // The lexer passes these through unescaped; an HTML-escaping lexer would show "&amp;" to the owner.
+  const rendered = renderTelegramMarkdown("Run `a < b && c > \"d\"`, then Tom \\& Jerry \\<x\\>, see <https://example.com/?a=1&b=2>, and keep `&amp;` as typed.");
+  assert.equal(rendered.text, "Run a < b && c > \"d\", then Tom & Jerry <x>, see https://example.com/?a=1&b=2, and keep &amp; as typed.");
+  assert.deepEqual(textFor("Use `x && y`", "code"), ["x && y"]);
+  assert.ok(rendered.entities.some(entity => entity.type === "text_link" && entity.url === "https://example.com/?a=1&b=2"));
+});

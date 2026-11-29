@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { InputError } from "../src/shared/protocol.js";
 import { StateError, type Choice, type Delivery, type Job, type Reminder } from "../src/worker/store.js";
 import { answerTelegramCallback, editTelegramKeyboard, sendTelegram, telegramUpdate } from "../src/worker/transport.js";
-import { formatTelegramStatus } from "../src/worker/telegram-view.js";
+import { formatTelegramApproval, formatTelegramStatus } from "../src/worker/telegram-view.js";
 
 const config = { TELEGRAM_OWNER_ID: "123", TELEGRAM_CHAT_ID: "123", TELEGRAM_BOT_TOKEN: "test-only-token" };
 const callback = {
@@ -199,4 +199,14 @@ test("status selects actual latest completions and nearest scheduled reminder wi
   assert.ok(!output.includes("cancelled-reminder"));
   assert.ok(!output.includes("stale-question"));
   assert.ok(!output.includes("private output"));
+});
+
+test("the approval card bolds the folder name, also when the folder ends with a slash", () => {
+  const job = { jobId: "job-1", command: "npm test", timeoutMs: 90_000 } as Parameters<typeof formatTelegramApproval>[0];
+  for (const [cwd, name] of [["/work/garden-app", "garden-app"], ["/work/garden-app/", "garden-app"], ["/", "/"]] as const) {
+    const card = formatTelegramApproval({ ...job, cwd });
+    const bold = card.entities.filter(entity => entity.type === "bold").map(entity => card.text.slice(entity.offset, entity.offset + entity.length));
+    assert.deepEqual(bold, ["Run on your Mac?", name], cwd);
+    assert.ok(card.entities.every(entity => entity.length > 0));
+  }
 });

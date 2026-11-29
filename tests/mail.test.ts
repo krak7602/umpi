@@ -124,6 +124,54 @@ test("bootstrap and incremental scans durably drain every bounded batch before a
   assert.match(expired.issues[0]!, /re-bootstrap/);
 });
 
+test("only a deleted message or thread is skipped; rate limits and server errors never advance the cursor", async () => {
+  const rows = {
+    kept: message("kept", "thread-kept", "2027-04-10T09:00:00Z", ["INBOX", "UNREAD"], "Sender <sender@example.test>", "Kept"),
+    flaky: message("flaky", "thread-flaky", "2027-04-10T10:00:00Z", ["INBOX", "UNREAD"], "Sender <sender@example.test>", "Flaky"),
+  };
+  const base = gmailTransport(rows, { history: ["kept", "flaky", "gone"] });
+  for (const status of [429, 500, 503, 401]) {
+    for (const target of ["/messages/flaky", "/threads/thread-flaky"]) {
+      const result = await readGmailChanges(credentials, { mode: "incremental", after: AFTER, historyId: "100" }, NOW, async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith(target) && url.searchParams.get("format") !== "full") return new Response("busy", { status });
+        return base(input, init);
+      });
+      assert.equal(result.status, "unavailable", `HTTP ${status} on ${target}`);
+      assert.equal(result.historyId, null); assert.equal(result.continuation, null); assert.deepEqual(result.threads, []);
+      assert.match(result.issues[0]!, new RegExp(`HTTP ${status}`));
+    }
+    const body = await readGmailChanges(credentials, { mode: "incremental", after: AFTER, historyId: "100" }, NOW, async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/messages/flaky") && url.searchParams.get("format") === "full") return new Response("busy", { status });
+      return base(input, init);
+    });
+    assert.equal(body.status, "unavailable", `HTTP ${status} on the full body`); assert.equal(body.historyId, null);
+  }
+  // "gone" was deleted after the history entry: the pass completes without it.
+  const complete = await readGmailChanges(credentials, { mode: "incremental", after: AFTER, historyId: "100" }, NOW, base);
+  assert.equal(complete.status, "complete"); assert.equal(complete.historyId, "200");
+  assert.deepEqual(complete.threads.map(thread => thread.subject).sort(), ["Flaky", "Kept"]);
+});
+
+test("drafts, trash and spam are not incoming mail; padded base64url bodies decode", async () => {
+  const padded = (text: string) => ({ ...payload("Sender <sender@example.test>", "Invoice", text), body: { data: Buffer.from(text).toString("base64").replace(/\+/g, "-").replace(/\//g, "_") } });
+  const rows = {
+    incoming: { ...message("incoming", "thread-a", "2027-04-10T09:00:00Z", ["INBOX", "UNREAD"], "Sender <sender@example.test>", "Invoice"), payload: padded("Total due: 12 coins.") },
+    draft: message("draft", "thread-a", "2027-04-10T10:00:00Z", ["DRAFT"], "Owner <owner@example.test>", "Re: Invoice", "Unsent draft"),
+    spam: message("spam", "thread-b", "2027-04-10T11:00:00Z", ["SPAM", "UNREAD"], "Stranger <stranger@example.test>", "Prize"),
+    trash: message("trash", "thread-c", "2027-04-10T11:00:00Z", ["TRASH", "INBOX"], "Sender <sender@example.test>", "Old note"),
+  };
+  assert.match(rows.incoming.payload.body.data, /=$/, "the fixture body keeps its padding");
+  const result = await readGmailChanges(credentials, { mode: "bootstrap", after: AFTER }, NOW, gmailTransport(rows));
+  assert.equal(result.status, "complete");
+  assert.deepEqual(result.threads.map(thread => thread.subject), ["Invoice"]);
+  const thread = result.threads[0]!;
+  assert.equal(thread.awaitingReply, true, "an unsent draft is not the owner's reply");
+  assert.equal(thread.lastOutgoingAt, null);
+  assert.deepEqual(thread.messages.map(item => [item.direction, item.excerpt]), [["incoming", "Total due: 12 coins."]]);
+});
+
 interface Fixture { owner: Store; proactive: ProactiveStore; mail: MailStore; runtime: MailRuntime; readonly wakes: number; time(now: number): void }
 function fixture(t: TestContext, enableMail = true, beforeMail?: (db: Database, proactive: ProactiveStore) => void): Fixture {
   const sqlite = new DatabaseSync(":memory:"); let depth = 0;
@@ -358,6 +406,42 @@ test("the mail screen asks the decision service two yes/no questions about bound
   assert.equal(calls[0]!.input.state.messages.length, 3, "only the latest three messages");
   assert.ok(calls[0]!.input.state.messages.every(message => message.excerpt.length === 600));
   assert.deepEqual((decisions.status() as { byPurpose: object }).byPurpose, { mail: { calls: 1, tokens: 600, failures: 0 } });
+});
+
+test("one mailbox whose scan stopped moving does not hold back the others' review", t => {
+  const f = fixture(t), settingsVersion = f.mail.settings().version;
+  f.mail.ensureAccounts(["primary", "work"], NOW);
+  const continuation: GmailSyncContinuation = { mode: "bootstrap", startHistoryId: "200", resultHistoryId: "200", pageToken: "next-page", pendingMessageIds: [] };
+  f.mail.applySync("work", settingsVersion, { status: "partial", checkedAt: new Date(NOW).toISOString(), historyId: null, continuation, threads: [], discovered: 0, issues: [] }, NOW);
+  // The work mailbox keeps failing on its next page.
+  for (let minute = 1; minute <= 45; minute++) {
+    f.mail.applySync("work", settingsVersion, { status: "unavailable", checkedAt: new Date(NOW + minute * 60_000).toISOString(), historyId: null, continuation: null, threads: [], discovered: 0, issues: ["Gmail is temporarily unavailable."] }, NOW + minute * 60_000);
+  }
+  f.mail.applySync("primary", settingsVersion, syncResult(snapshot()), NOW + 10 * 60_000);
+  f.time(NOW + 10 * 60_000);
+  f.proactive.drive(Date.now(), false, { telegram: "mail-review" });
+  assert.equal(f.proactive.runForSession("mail-review"), undefined, "a recent scan still holds the review");
+  const later = NOW + 46 * 60_000;
+  f.mail.applySync("primary", settingsVersion, syncResult(snapshot(), "201"), later);
+  f.time(later);
+  f.proactive.drive(later, false, { telegram: "mail-review" });
+  assert.ok(f.proactive.runForSession("mail-review"), "the stuck scan no longer starves the healthy mailbox");
+});
+
+test("a sync result for settings that changed during the read is dropped without failing the drive", async t => {
+  const f = fixture(t);
+  const mailCredentials = JSON.stringify({ clientId: "fixture-client", clientSecret: "fixture-secret", refreshToken: "fixture-refresh" });
+  const transport = gmailTransport({ only: message("only", "thread-only", "2027-04-10T09:00:00Z", ["INBOX", "UNREAD"]) });
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    // The owner changes the poll interval while Gmail is being read.
+    if (url.pathname.endsWith("/profile")) f.mail.configure({ expectedVersion: f.mail.settings().version, enabled: true, lookbackDays: 14, pollMinutes: 60 }, "mail-owner", Date.now());
+    return transport(input, init);
+  });
+  const runtime = new MailRuntime(f.mail, mailCredentials, async () => {});
+  await runtime.drive(NOW);
+  assert.equal(f.mail.account("primary")?.lastStatus, null, "the stale result was not applied");
+  assert.equal(f.mail.settings().pollMinutes, 60);
 });
 
 test("Telegram mail controls bind the confirmed message and exact settings version", async t => {

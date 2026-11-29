@@ -119,6 +119,7 @@ test("GitHub repositories are cloned over SSH", () => {
   assert.deepEqual(githubRemote("https://github.com/me/site.git"), { remote: "git@github.com:me/site.git", name: "site" });
   assert.deepEqual(githubRemote("git@github.com:me/site"), { remote: "git@github.com:me/site.git", name: "site" });
   assert.throws(() => githubRemote("https://gitlab.com/me/site"), /owner\/name/);
+  for (const bad of ["../app", "me/..", "me/.", "../..", "me/a..b"]) assert.throws(() => githubRemote(bad), /owner\/name/, bad);
 });
 
 test("a cloud machine is created, used, put to sleep when idle, listed without waking, and woken by use", async t => {
@@ -215,6 +216,12 @@ test("the gateway maps pi-ai events to pi-messages and refuses unknown machines"
   // Earlier turns are named for the real provider again.
   assert.equal((seen.context as { messages: { api: string; provider: string }[] }).messages[0]!.api, "anthropic-messages");
   assert.equal(asProviderContext({ messages: [] } as never, model as never).messages.length, 0);
+  // A body with no length is still read only up to the limit.
+  let pulled = 0;
+  const endless = new ReadableStream<Uint8Array>({ pull(controller) { pulled++; controller.enqueue(new Uint8Array(1_000_000).fill(32)); } });
+  const huge = new Request("https://umpi.example/api/cloud/model/messages", { method: "POST", headers: { authorization: `Bearer ${"t".repeat(30)}` }, body: endless, duplex: "half" } as RequestInit);
+  await assert.rejects(cloudModelRequest(huge, gateway), { status: 413 });
+  assert.ok(pulled <= 26, "reading stops at the limit");
 });
 
 test("the app's cloud machine controls are device routes", async () => {

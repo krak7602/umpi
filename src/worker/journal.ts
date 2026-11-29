@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import { isPlanInline, mergeDailyPlan, planningDay, planningDayBounds, shiftPlanningDay, type PlanEntry, type PlanSection } from "../shared/daily-planning.js";
+import { isPlanInline, mergeDailyPlan, nextPlanningTime, planningDay, planningDayBounds, shiftPlanningDay, type PlanEntry, type PlanSection } from "../shared/daily-planning.js";
 import { editNoteLine, MAX_NOTE_LINE_LENGTH, type NoteLineAction, type NoteLineEdit, type NoteLineResult } from "../shared/note-edit.js";
 import { InputError, record } from "../shared/protocol.js";
 import { vaultNoteRevision } from "../shared/vault-planning.js";
@@ -39,6 +39,10 @@ const CLOSE_OUT_LINES = 18;
 const TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 /** Keys of lines the owner asked for in conversation (`add`). Automatic lines have other keys. */
 const OWNER_KEY = "note-";
+/** Sections `add_to_daily_note` may write. */
+const ADD_SECTIONS: readonly PlanSection[] = ["tasks", "schedule", "done", "notes", "links"];
+/** The same identity rule the daily-plan merge enforces, checked per entry so one bad entry fails alone. */
+const ENTRY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const iso = (now: number) => new Date(now).toISOString();
 const shortId = (prefix: string, value: string) => `${prefix}-${createHash("sha256").update(value).digest("hex").slice(0, 16)}`;
@@ -120,7 +124,19 @@ export class JournalStore {
     this.db.all("UPDATE umpi_journal_entries SET data=? WHERE key=? AND status='queued'", JSON.stringify({ ...JSON.parse(row.data) as QueuedEntry, text, updatedAt: now }), key);
   }
   queued(): QueuedEntry[] {
-    return this.db.all<{ data: string }>("SELECT data FROM umpi_journal_entries WHERE status='queued' ORDER BY day, rowid").map(row => JSON.parse(row.data) as QueuedEntry);
+    const result: QueuedEntry[] = [];
+    for (const row of this.db.all<{ key: string; data: string }>("SELECT key,data FROM umpi_journal_entries WHERE status='queued' ORDER BY day, rowid")) {
+      try { result.push(JSON.parse(row.data) as QueuedEntry); }
+      // An unreadable row is set aside instead of stopping every other queued line.
+      catch { this.db.all("UPDATE umpi_journal_entries SET status='failed' WHERE key=?", row.key); }
+    }
+    return result;
+  }
+  /** Lines that can never be written (for example text the note format refuses) stop retrying at once. */
+  fail(entries: QueuedEntry[], issue: string, now: number): void {
+    this.db.transaction(() => {
+      for (const entry of entries) this.db.all("UPDATE umpi_journal_entries SET status='failed', data=? WHERE key=?", JSON.stringify({ ...entry, status: "failed", issue, updatedAt: now }), entry.key);
+    });
   }
   settle(entries: QueuedEntry[], status: QueuedEntry["status"], issue: string | null, now: number): void {
     this.db.transaction(() => {
@@ -177,9 +193,9 @@ export class JournalRuntime {
   private clock(instant: number): string {
     return new Intl.DateTimeFormat("en-GB", { timeZone: this.timezone, hour: "2-digit", minute: "2-digit" }).format(instant);
   }
+  /** A local wall-clock time on a local day. DST changes keep the wall time. */
   private at(day: string, time: string): number {
-    const [hours, minutes] = time.split(":").map(Number) as [number, number];
-    return Date.parse(planningDayBounds(day, this.timezone).start) + hours * HOUR + minutes * MINUTE;
+    return nextPlanningTime(Date.parse(planningDayBounds(day, this.timezone).start) - 1, this.timezone, time);
   }
   /** Today's note is written by morning preparation; never race it with another write. */
   private planningBusy(day: string): boolean {
@@ -188,7 +204,8 @@ export class JournalRuntime {
   }
 
   /** Owner request from conversation: written on the next drive, not batched. */
-  add(day: string, section: PlanSection, text: string, now = Date.now()): { key: string; day: string } {
+  add(day: string, section: PlanSection, text: string, now = Date.now(), identity?: string): { key: string; day: string } {
+    if (!ADD_SECTIONS.includes(section)) throw new InputError("section must be tasks, schedule, done, notes, or links");
     const today = planningDay(now, this.timezone);
     let target: string;
     try { target = shiftPlanningDay(day, 0); } catch { throw new InputError("day must be a valid local date"); }
@@ -196,7 +213,8 @@ export class JournalRuntime {
     if (!line(text)) throw new InputError("The note line must be one readable line of text");
     // Without a vault nothing would ever write the line; say so now instead of queueing it.
     if (!this.sources.vault()) throw new StateError(503, "The notes vault is not available, so the line was not added");
-    const key = `${OWNER_KEY}${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    // A stable identity (the tool call) makes a replayed request queue the same line once.
+    const key = identity ? shortId(OWNER_KEY.slice(0, -1), identity) : `${OWNER_KEY}${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     this.store.queue(target, [{ key, section, text }], true, now);
     return { key, day: target };
   }
@@ -244,6 +262,8 @@ export class JournalRuntime {
   }
 
   editResult(key: string): NoteEditOutcome | undefined { return this.proactive.owner.effectResult<NoteEditOutcome>(key); }
+  addResult(key: string): { key: string; day: string } | undefined { return this.proactive.owner.effectResult<{ key: string; day: string }>(key); }
+  keepAddResult(key: string, queued: { key: string; day: string }): void { this.proactive.owner.effect(key, () => queued); }
   keepEditResult(key: string, outcome: NoteEditOutcome): void { this.proactive.owner.effect(key, () => outcome); }
 
   /** New timed calendar events for today, from the default-check calendar cache. Identities match the planner's. */
@@ -303,13 +323,29 @@ export class JournalRuntime {
     this.proactive.owner.enqueue(`journal:checkin:${day}:${time}`, "telegram", text);
   }
 
-  private async write(day: string, entries: QueuedEntry[], client: VaultPlanningClient, now: number): Promise<void> {
+  private async write(day: string, batch: QueuedEntry[], client: VaultPlanningClient, now: number): Promise<void> {
+    let entries = batch;
     try {
       const snapshot = await client.getSnapshot(day);
       if (snapshot.revision !== vaultNoteRevision(snapshot.target)) throw new Error("note revision mismatch");
       // No previous baselines: existing marked lines are kept as written, and an entry whose marker exists is not repeated.
-      const patchEntries: PlanEntry[] = entries.map(entry => ({ id: entry.key, section: entry.section, text: entry.text, ...(entry.certainty ? { certainty: entry.certainty } : {}) }));
-      const merged = mergeDailyPlan({ day, current: snapshot.target, template: snapshot.template, previous: [], patch: { entries: patchEntries, coverage: [] } });
+      const merge = (list: QueuedEntry[]) => mergeDailyPlan({ day, current: snapshot.target, template: snapshot.template, previous: [],
+        patch: { entries: list.map((entry): PlanEntry => ({ id: entry.key, section: entry.section, text: entry.text, ...(entry.certainty ? { certainty: entry.certainty } : {}) })), coverage: [] } });
+      // One malformed line must not hold back the rest of the day's lines.
+      const invalid = entries.filter(entry => !ENTRY_ID.test(entry.key) || entry.key.includes("--") || !ADD_SECTIONS.includes(entry.section) || !isPlanInline(entry.text));
+      if (invalid.length) this.store.fail(invalid, "This line cannot be written to the note.", now);
+      entries = entries.filter(entry => !invalid.includes(entry));
+      if (!entries.length) return;
+      let merged: ReturnType<typeof merge>;
+      try { merged = merge(entries); }
+      catch (error) {
+        // Lines that fail alone while others merge are set aside; when every line fails, the note itself is the problem.
+        const failing = entries.filter(entry => { try { merge([entry]); return false; } catch { return true; } });
+        if (!failing.length || failing.length === entries.length) throw error;
+        this.store.fail(failing, "This line cannot be written to the note.", now);
+        entries = entries.filter(entry => !failing.includes(entry));
+        merged = merge(entries);
+      }
       if (merged.text === snapshot.target) { this.store.settle(entries, "written", null, now); return; }
       const result = await client.applyNote({ intentId: `journal-${randomUUID()}`, day, beforeRevision: snapshot.revision, text: merged.text, expiresAt: iso(now + 15 * MINUTE) });
       if (result.status === "synced" && result.revision === vaultNoteRevision(merged.text)) {
@@ -328,9 +364,14 @@ export class JournalRuntime {
     const client = this.sources.vault(), enabled = this.proactive.settings().enabled;
     if (!client) return;
     // Close out yesterday once, after this morning's preparation time.
-    if (enabled && settings.closeOut && !this.store.mark(`closeout:${yesterday}`) && now >= this.at(today, this.sources.planning.settings().time)) {
-      this.store.setMark(`closeout:${yesterday}`, now);
-      this.store.queue(yesterday, await this.closeOut(yesterday, now), true, now);
+    if (enabled && settings.closeOut && !this.store.mark(`closeout:${yesterday}`) && now >= this.at(today, this.sources.planning.settings().time)
+      && now - (this.store.mark(`closeout-try:${yesterday}`) ?? -Infinity) >= RETRY_MS) {
+      // The day counts as closed out only once its lines are queued; a failed read is retried later.
+      this.store.setMark(`closeout-try:${yesterday}`, now);
+      try {
+        const lines = await this.closeOut(yesterday, now);
+        this.store.db.transaction(() => { this.store.queue(yesterday, lines, true, now); this.store.setMark(`closeout:${yesterday}`, now); });
+      } catch { /* retried after RETRY_MS */ }
     }
     for (const time of enabled ? settings.checkIns : []) {
       const due = this.at(today, time), key = `checkin:${today}:${time}`;
@@ -372,7 +413,10 @@ export class JournalRuntime {
     const settings = this.store.settings(), today = planningDay(now, this.timezone), yesterday = shiftPlanningDay(today, -1), tomorrow = shiftPlanningDay(today, 1);
     const due: number[] = [];
     const planningTime = this.sources.planning.settings().time;
-    if (enabled && settings.closeOut) due.push(this.store.mark(`closeout:${yesterday}`) ? this.at(tomorrow, planningTime) : Math.max(now, this.at(today, planningTime)));
+    if (enabled && settings.closeOut) {
+      due.push(this.store.mark(`closeout:${yesterday}`) ? this.at(tomorrow, planningTime)
+        : Math.max(now, this.at(today, planningTime), (this.store.mark(`closeout-try:${yesterday}`) ?? -Infinity) + RETRY_MS));
+    }
     for (const time of enabled ? settings.checkIns : []) {
       const todayAt = this.at(today, time);
       due.push(!this.store.mark(`checkin:${today}:${time}`) && now < todayAt + CHECK_IN_WINDOW_MS ? Math.max(now, todayAt) : this.at(tomorrow, time));
@@ -431,8 +475,16 @@ export function journalTools(runtime: JournalRuntime, isBackground: (conversatio
       try {
         if (isBackground(String(api.conversationId))) throw new StateError(403, "Daily-note additions are for the owner's own conversation");
         const body = record(input);
+        if (Object.keys(body).some(key => !["text", "section", "day"].includes(key))) throw new InputError("Unknown daily-note addition field");
+        if (typeof body.text !== "string") throw new InputError("text must be text");
+        if (!ADD_SECTIONS.includes(body.section as PlanSection)) throw new InputError("section must be tasks, schedule, done, notes, or links");
+        if (body.day !== undefined && (typeof body.day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.day))) throw new InputError("day must be a local date");
         const day = typeof body.day === "string" ? body.day : planningDay(Date.now(), runtime.timezone);
-        const queued = runtime.add(day, body.section as PlanSection, String(body.text));
+        // The tool task is the replay key: a repeated call queues the line once and returns the first answer.
+        const identity = `journal-add:${String(api.conversationId)}:${String(api.taskId)}`;
+        const prior = runtime.addResult(identity);
+        const queued = prior ?? runtime.add(day, body.section as PlanSection, body.text, Date.now(), identity);
+        if (!prior) runtime.keepAddResult(identity, queued);
         await runtime.wake();
         return { content: [{ type: "text", text: JSON.stringify({ queued: true, day: queued.day, note: "Queued for the daily note; it is written within a few minutes. It is not confirmed yet." }) }] };
       } catch (error) {

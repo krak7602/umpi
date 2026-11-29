@@ -173,14 +173,24 @@ createServer(async (req, res) => {
     if (path === "/snapshot" && req.method === "POST") {
       await stopT3();
       const file = "/tmp/state.tar.zst";
+      // The archive holds the whole home folder; it never outlives the request, whether it succeeds or not.
+      const cleanup = () => rm(file, { force: true }).catch(() => undefined);
       await rm(file, { force: true });
-      await run("tar", ["--zstd", "-cf", file, ...EXCLUDE.flatMap(item => ["--exclude", item]), "-C", HOME, "."], { timeout: 600_000, maxBuffer: 1 << 20 });
-      const { size } = await stat(file);
-      // Umpi checks what it receives against this before the new saved state replaces the old one.
-      const sha256 = createHash("sha256");
-      for await (const chunk of createReadStream(file)) sha256.update(chunk);
-      res.writeHead(200, { "content-type": "application/zstd", "content-length": String(size), "x-umpi-sha256": sha256.digest("hex") });
-      return void createReadStream(file).pipe(res);
+      let size, digest;
+      try {
+        await run("tar", ["--zstd", "-cf", file, ...EXCLUDE.flatMap(item => ["--exclude", item]), "-C", HOME, "."], { timeout: 600_000, maxBuffer: 1 << 20 });
+        ({ size } = await stat(file));
+        // Umpi checks what it receives against this before the new saved state replaces the old one.
+        const sha256 = createHash("sha256");
+        for await (const chunk of createReadStream(file)) sha256.update(chunk);
+        digest = sha256.digest("hex");
+      } catch (error) { await cleanup(); throw error; }
+      res.writeHead(200, { "content-type": "application/zstd", "content-length": String(size), "x-umpi-sha256": digest });
+      const stream = createReadStream(file);
+      // A read error cuts the response short, so Umpi's size and hash checks reject it instead of keeping a partial state.
+      stream.on("error", () => { res.destroy(); void cleanup(); });
+      res.on("close", () => { stream.destroy(); void cleanup(); });
+      return void stream.pipe(res);
     }
     if (path === "/pairing" && req.method === "POST") {
       // A one-time link for the owner's T3 Code app, at the machine's public address.

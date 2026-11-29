@@ -108,9 +108,11 @@ test("background APNs requests carry real ES256 JWT signatures and correctly sco
 test("alerts ask for review without asserting device work, and production is explicit", async t => {
   const remote = await provider(t);
   const { config } = signingFixture();
-  await sendCompanionPush({ ...target, apnsEnvironment: "production" }, { ...event, alert: true }, config, { fetch: remote.transport() });
+  const at = Date.parse("2026-11-03T10:00:00Z");
+  await sendCompanionPush({ ...target, apnsEnvironment: "production" }, { ...event, alert: true }, config, { fetch: remote.transport(), now: () => at });
   assert.equal(remote.destinations[0], `https://api.push.apple.com/3/device/${target.apnsToken}`);
   assert.equal(remote.requests[0]!.headers["apns-priority"], "10");
+  assert.equal(remote.requests[0]!.headers["apns-expiration"], String(at / 1_000 + 900), "an alert waits up to 15 minutes for an offline device");
   assert.equal(remote.requests[0]!.headers["apns-push-type"], "alert");
   assert.deepEqual(remote.requests[0]!.body, {
     aps: { alert: { title: "Umpi", body: "Open Umpi to review the latest changes." }, "content-available": 1 }, revision: 7,

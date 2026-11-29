@@ -113,6 +113,11 @@ test("web tools refuse without a key, in background reviews, and say why the pro
   const missing = setup(t, { key: undefined });
   const unconfigured = await missing.run("web_search", { objective: "x", queries: ["x"] });
   assert.equal(unconfigured.error, true); assert.match(unconfigured.value, /not configured/);
+  const keyless = setup(t, { key: undefined, owner: ["open example.org"] });
+  assert.match((await keyless.run("read_web_page", { urls: ["https://example.org"] })).value, /not configured/);
+  assert.equal(spent(missing.usage), 0, "a search without a key is not charged");
+  assert.equal(spent(keyless.usage), 0, "a page read without a key is not charged");
+  assert.equal(pagesRead(keyless.usage), 0);
 
   const background = setup(t, { background: ["review"] });
   const refused = await background.run("web_search", { objective: "x", queries: ["x"] }, "review");

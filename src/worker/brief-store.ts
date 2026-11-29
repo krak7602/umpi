@@ -65,6 +65,11 @@ export class BriefStore {
     }
     if (previous.status !== "active") this.proactive.updateCommitment(previous.id, { ...commitmentEdit(previous), status: "active", nextReviewAt: null, blocker: null }, now);
   }
+  /** A disabled brief leaves no live review behind: a pending retry or event would otherwise still run. */
+  private cancelCommitment(now: number): void {
+    const previous = this.commitment();
+    if (previous && previous.status !== "cancelled") this.proactive.updateCommitment(previous.id, { ...commitmentEdit(previous), status: "cancelled", nextReviewAt: null, blocker: null }, now);
+  }
   configure(value: unknown, sessionId: string, now = Date.now()): BriefSettings {
     const body = record(value);
     if (Object.keys(body).some(key => !["expectedVersion", "enabled", "time"].includes(key))) throw new InputError("Unknown brief setting");
@@ -78,6 +83,7 @@ export class BriefStore {
       const settings: BriefSettings = { version: previous.version + 1, enabled: body.enabled as boolean, time };
       this.db.all("UPDATE umpi_brief_settings SET data=? WHERE id=1", JSON.stringify(settings));
       if (settings.enabled) this.ensureCommitment(sessionId, now);
+      else this.cancelCommitment(now);
       // Enabling after today's time starts tomorrow; "Brief now" covers an immediate one.
       const today = planningDay(now, this.timezone);
       if (settings.enabled && !previous.enabled && !this.brief(today) && this.scheduledAt(today) <= now) {
@@ -101,7 +107,8 @@ export class BriefStore {
   }
   private request(manual: boolean, now: number): BriefRecord {
     const day = planningDay(now, this.timezone), previous = this.brief(day);
-    if (!this.commitment()) throw new StateError(409, "Enable the morning brief in /brief first");
+    const commitment = this.commitment();
+    if (!commitment || !["active", "blocked"].includes(commitment.status)) throw new StateError(409, "Enable the morning brief in /brief first");
     const brief = this.save({ day, version: (previous?.version ?? 0) + 1, status: "requested", manual, runId: null, text: null, requestedAt: iso(now), committedAt: null });
     // Commitments created before retry policies existed adopt the current one here.
     this.proactive.setRetryPolicy(BRIEF_COMMITMENT_ID, BRIEF_RETRY);

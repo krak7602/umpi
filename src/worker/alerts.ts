@@ -1,6 +1,7 @@
-import { planningDay, planningDayBounds, shiftPlanningDay } from "../shared/daily-planning.js";
+import { nextPlanningTime, planningDay, planningDayBounds, shiftPlanningDay } from "../shared/daily-planning.js";
 import { InputError, record } from "../shared/protocol.js";
-import type { ProactiveStore } from "./proactive-store.js";
+import type { Commitment, ProactiveStore } from "./proactive-store.js";
+import { PRIVATE_DETAILS_ISSUE } from "./calendar.js";
 import { readCalendarRange } from "./situation-tools.js";
 import type { SituationFact, SituationStore } from "./situation-store.js";
 import { StateError, type Database } from "./store.js";
@@ -64,11 +65,10 @@ export class AlertStore {
   markSent(key: string, now: number): void { this.db.all("INSERT OR IGNORE INTO umpi_alert_sent VALUES (?,?)", key, now); }
 }
 
-/** A local wall-clock time on the local day `offset` days from `instant`'s local day. */
+/** A local wall-clock time on the local day `offset` days from `instant`'s local day. DST changes keep the wall time. */
 function localTimeOn(instant: number, offset: number, time: string, timezone: string): number {
-  const day = shiftPlanningDay(planningDay(instant, timezone), offset), start = Date.parse(planningDayBounds(day, timezone).start);
-  const [hours, minutes] = time.split(":").map(Number) as [number, number];
-  return start + hours * HOUR + minutes * MINUTE;
+  const day = shiftPlanningDay(planningDay(instant, timezone), offset);
+  return nextPlanningTime(Date.parse(planningDayBounds(day, timezone).start) - 1, timezone, time);
 }
 function isLocalMidnight(instant: number, timezone: string): boolean {
   return Date.parse(planningDayBounds(planningDay(instant, timezone), timezone).start) === instant;
@@ -80,6 +80,14 @@ function money(fact: SituationFact): string {
 }
 
 interface Nudge { key: string; at: number; until: number; text: string }
+interface AlertWork {
+  /** The earliest instant an owner-visible message may go out: now, or the end of quiet hours. */
+  notifyAt: number;
+  pollAt?: number;
+  calendar: { event: CalendarCacheEvent; key: string; at: number }[];
+  nudges: { nudge: Nudge; at: number }[];
+  stalled: { commitment: Commitment; key: string; at: number }[];
+}
 
 /** The parent router authenticates the owner control credential before calling this. */
 export async function alertRequest(request: Request, runtime: AlertRuntime, wake: () => Promise<void>): Promise<Response | undefined> {
@@ -103,7 +111,9 @@ export class AlertRuntime {
   ) {}
   private get timezone(): string { return this.proactive.timezone; }
   private clock(instant: number): string {
-    return new Intl.DateTimeFormat("en-IN", { timeZone: this.timezone, hour: "numeric", minute: "2-digit" }).format(instant);
+    // ICU versions differ on day-period casing ("AM" or "am"); the alert text uses one form.
+    return new Intl.DateTimeFormat("en-IN", { timeZone: this.timezone, hour: "numeric", minute: "2-digit" }).formatToParts(instant)
+      .map(part => part.type === "dayPeriod" ? part.value.toLowerCase() : part.type === "literal" ? part.value.replace(/\s/gu, " ") : part.value).join("");
   }
   private dayWord(due: number, now: number): string {
     const today = planningDay(now, this.timezone), target = planningDay(due, this.timezone);
@@ -143,78 +153,94 @@ export class AlertRuntime {
     return result;
   }
 
-  private quiet(now: number): boolean | undefined {
-    const due = this.proactive.notificationDueAt(now);
-    return due === undefined ? undefined : due > now;
-  }
-
-  async drive(now = Date.now()): Promise<void> {
-    if (!this.proactive.settings().enabled) return;
-    const settings = this.store.settings(), owner = this.proactive.owner;
+  /**
+   * The one source of due work for both drive() and nextDue(). Each item carries the instant at which
+   * drive() acts on it, so an item with `at <= now` is always consumed by drive(now) and the alarm
+   * never re-arms in the past. Returns undefined when proactive delivery is off.
+   */
+  private work(now: number): AlertWork | undefined {
+    if (!this.proactive.settings().enabled) return undefined;
+    const notifyAt = this.proactive.notificationDueAt(now);
+    if (notifyAt === undefined) return undefined;
+    const settings = this.store.settings(), result: AlertWork = { notifyAt, calendar: [], nudges: [], stalled: [] };
     if (settings.calendarLeadMinutes > 0) {
-      const meta = this.store.meta();
-      if (meta.lastCalendarPoll === null || now - meta.lastCalendarPoll >= CALENDAR_POLL_MS) {
-        const range = await readCalendarRange(this.calendarCredentials(), planningDay(now, this.timezone), 2, this.timezone) as
-          { days: { coverage: string; issues?: string[]; events: { id?: string; title: string; start: string; end: string; allDay?: boolean; tentative?: boolean }[] }[] };
-        const events = range.days.flatMap(day => day.events.filter(event => !event.allDay)
-          .map(event => ({ key: `${event.start}|${event.title}`.slice(0, 300), title: event.title, start: event.start, end: event.end, tentative: event.tentative === true })));
-        const issue = range.days.flatMap(day => day.issues ?? [])[0] ?? null;
-        // A failed read keeps the previous cache instead of looking like an empty calendar.
-        if (!issue || events.length) this.store.replaceEvents(events, now);
-        if (!issue) this.onCalendar?.(range.days.flatMap(day => day.events.filter(event => !event.allDay)), now);
-        this.store.writeMeta({ lastCalendarPoll: now, calendarIssue: issue });
-      }
+      const last = this.store.meta().lastCalendarPoll;
+      result.pollAt = last === null ? now : last + CALENDAR_POLL_MS;
       for (const event of this.store.events(now)) {
-        const start = Date.parse(event.start), key = `cal:${event.key}`;
-        if (start - settings.calendarLeadMinutes * MINUTE > now || this.store.sent(key)) continue;
-        const quiet = this.quiet(now);
-        if (quiet === undefined) break;
-        this.store.markSent(key, now);
-        if (!quiet) owner.enqueue(`alert:${key}`, "telegram", `${event.tentative ? "Tentative, " : ""}at ${this.clock(start)}: ${event.title} (in ${Math.max(1, Math.round((start - now) / MINUTE))} min).`);
+        const key = `cal:${event.key}`;
+        if (!this.store.sent(key)) result.calendar.push({ event, key, at: Date.parse(event.start) - settings.calendarLeadMinutes * MINUTE });
       }
     }
     if (settings.dueSoon) {
       for (const nudge of this.nudges(now)) {
-        if (nudge.at > now || now >= nudge.until || this.store.sent(nudge.key)) continue;
-        const quiet = this.quiet(now);
-        if (quiet === undefined) break;
-        if (quiet) continue; // Deferred until quiet hours end, while still useful.
-        this.store.markSent(nudge.key, now);
-        owner.enqueue(`alert:${nudge.key}`, "telegram", nudge.text);
+        if (now >= nudge.until || this.store.sent(nudge.key)) continue;
+        // A nudge that falls in quiet hours waits for their end, while it is still useful.
+        const at = nudge.at > now ? nudge.at : notifyAt;
+        if (at < nudge.until) result.nudges.push({ nudge, at });
       }
     }
     if (settings.stalled) {
       const live = new Set(this.proactive.wakeups().filter(wake => wake.status === "scheduled" || wake.status === "running").map(wake => wake.commitmentId));
       for (const commitment of this.proactive.commitments()) {
         if (!["active", "blocked"].includes(commitment.status) || this.ownedCommitment(commitment.id) || commitment.nextReviewAt || live.has(commitment.id)) continue;
-        if (Date.parse(commitment.updatedAt) > now - STALLED_AFTER_MS) continue;
         const key = `stalled:${commitment.id}:v${commitment.version}`;
-        if (this.store.sent(key)) continue;
-        const dueAt = this.proactive.notificationDueAt(now);
-        if (dueAt === undefined) break;
-        this.store.markSent(key, now);
-        this.proactive.triggerEvent(commitment.id, dueAt);
+        if (!this.store.sent(key)) result.stalled.push({ commitment, key, at: Date.parse(commitment.updatedAt) + STALLED_AFTER_MS });
       }
+    }
+    return result;
+  }
+
+  private async pollCalendar(now: number): Promise<void> {
+    let range: { days: { coverage: string; issues?: string[]; events: { id?: string; title: string; start: string; end: string; allDay?: boolean; tentative?: boolean }[] }[] };
+    try {
+      range = await readCalendarRange(this.calendarCredentials(), planningDay(now, this.timezone), 2, this.timezone, now) as typeof range;
+    } catch {
+      // A failed read keeps the previous cache and waits for the next poll instead of retrying at once.
+      this.store.writeMeta({ lastCalendarPoll: now, calendarIssue: "Calendar could not be read." });
+      return;
+    }
+    const events = range.days.flatMap(day => day.events.filter(event => !event.allDay)
+      .map(event => ({ key: `${event.start}|${event.title}`.slice(0, 300), title: event.title, start: event.start, end: event.end, tentative: event.tentative === true })));
+    // Hidden details on a shared calendar still list the event, so they do not make the schedule incomplete.
+    const issue = range.days.flatMap(day => (day.issues ?? []).filter(item => item !== PRIVATE_DETAILS_ISSUE))[0] ?? null;
+    // A failed read keeps the previous cache instead of looking like an empty calendar.
+    if (!issue || events.length) this.store.replaceEvents(events, now);
+    if (!issue) this.onCalendar?.(range.days.flatMap(day => day.events.filter(event => !event.allDay)), now);
+    this.store.writeMeta({ lastCalendarPoll: now, calendarIssue: issue });
+  }
+
+  async drive(now = Date.now()): Promise<void> {
+    let work = this.work(now);
+    if (!work) return;
+    if (work.pollAt !== undefined && work.pollAt <= now) {
+      await this.pollCalendar(now);
+      work = this.work(now);
+      if (!work) return;
+    }
+    const owner = this.proactive.owner, quiet = work.notifyAt > now;
+    for (const { event, key, at } of work.calendar) {
+      if (at > now) continue;
+      // Heads-ups are only useful before the event, so quiet hours drop them instead of deferring.
+      this.store.markSent(key, now);
+      const start = Date.parse(event.start);
+      if (!quiet) owner.enqueue(`alert:${key}`, "telegram", `${event.tentative ? "Tentative, " : ""}at ${this.clock(start)}: ${event.title} (in ${Math.max(1, Math.round((start - now) / MINUTE))} min).`);
+    }
+    for (const { nudge, at } of work.nudges) {
+      if (at > now) continue;
+      this.store.markSent(nudge.key, now);
+      owner.enqueue(`alert:${nudge.key}`, "telegram", nudge.text);
+    }
+    for (const { commitment, key, at } of work.stalled) {
+      if (at > now) continue;
+      this.store.markSent(key, now);
+      this.proactive.triggerEvent(commitment.id, work.notifyAt);
     }
   }
 
   nextDue(now = Date.now()): number | undefined {
-    if (!this.proactive.settings().enabled) return;
-    const settings = this.store.settings(), due: number[] = [];
-    if (settings.calendarLeadMinutes > 0) {
-      const last = this.store.meta().lastCalendarPoll;
-      due.push(last === null ? now : last + CALENDAR_POLL_MS);
-      const next = this.store.events(now).find(event => !this.store.sent(`cal:${event.key}`));
-      if (next) due.push(Date.parse(next.start) - settings.calendarLeadMinutes * MINUTE);
-    }
-    if (settings.dueSoon) for (const nudge of this.nudges(now)) if (now < nudge.until && !this.store.sent(nudge.key)) due.push(nudge.at);
-    if (settings.stalled) {
-      for (const commitment of this.proactive.commitments()) {
-        if (["active", "blocked"].includes(commitment.status) && !this.ownedCommitment(commitment.id) && !commitment.nextReviewAt && !this.store.sent(`stalled:${commitment.id}:v${commitment.version}`)) {
-          due.push(Date.parse(commitment.updatedAt) + STALLED_AFTER_MS);
-        }
-      }
-    }
+    const work = this.work(now);
+    if (!work) return undefined;
+    const due = [...(work.pollAt === undefined ? [] : [work.pollAt]), ...work.calendar.map(item => item.at), ...work.nudges.map(item => item.at), ...work.stalled.map(item => item.at)];
     return due.length ? Math.max(now, Math.min(...due)) : undefined;
   }
 

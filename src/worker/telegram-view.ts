@@ -13,7 +13,10 @@ export function formatTelegramApproval(job: Job): { text: string; entities: Tele
   const commandOffset = title.length + 2;
   const folderPrefix = "\n\nFolder\n";
   const folderOffset = commandOffset + job.command.length + folderPrefix.length;
-  const folderNameOffset = job.cwd === "/" ? 0 : job.cwd.lastIndexOf("/") + 1;
+  // The folder's own name is bold; a trailing "/" ("/work/app/") does not leave it empty.
+  const folder = job.cwd.replace(/\/+$/, "") || job.cwd;
+  const folderNameOffset = folder === "/" ? 0 : folder.lastIndexOf("/") + 1;
+  const folderNameLength = folder.length - folderNameOffset;
   const minutes = Math.floor(job.timeoutMs / 60_000);
   const seconds = (job.timeoutMs % 60_000) / 1_000;
   const duration = minutes ? `${minutes}m${seconds ? ` ${seconds}s` : ""}` : `${seconds}s`;
@@ -23,7 +26,7 @@ export function formatTelegramApproval(job: Job): { text: string; entities: Tele
       { type: "bold", offset: 0, length: title.length },
       { type: "pre", offset: commandOffset, length: job.command.length },
       { type: "blockquote", offset: folderOffset, length: job.cwd.length },
-      { type: "bold", offset: folderOffset + folderNameOffset, length: job.cwd.length - folderNameOffset },
+      ...(folderNameLength > 0 ? [{ type: "bold" as const, offset: folderOffset + folderNameOffset, length: folderNameLength }] : []),
     ],
   };
 }

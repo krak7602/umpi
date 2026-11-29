@@ -249,3 +249,32 @@ test("a held notice cuts a long message and says how much it left out", () => {
   const text = describe({ kind: "send", threadId: "th-1", message: "x".repeat(650) }, "Work Mac", "Fix\nthe login bug");
   assert.match(text, /^Send to "Fix the login bug" \(thread th-1\) on Work Mac:\n\nx{600}… \(50 more characters not shown\)$/);
 });
+
+test("a check that was slow does not undo an unwatch or a new arm made meanwhile", async t => {
+  const f = fixture(t);
+  f.watcher.arm("mac", "th-1", "asked", "Fix the login bug");
+  f.thread("th-1", "completed", { id: "run-9", status: "completed", requestedAt: iso(5_000), completedAt: iso(30_000) });
+  const original = f.fake.t3.states.bind(f.fake.t3);
+  // The owner stops following the thread while its state is being read.
+  (f.fake.t3 as { states: typeof original }).states = async (machine, ids) => { const found = await original(machine, ids); f.watcher.unwatch("mac", "th-1"); return found; };
+  f.at(MINUTE); await f.watcher.drive();
+  assert.equal(f.watcher.watching().length, 0, "the unwatch stands");
+  assert.equal(f.notices().length, 0, "and no notice went out for it");
+});
+
+test("the same held request is held once, and a held start reports on the thread it created", async t => {
+  const f = fixture(t);
+  f.fake.offline = true;
+  const start: T3Action = { kind: "start", title: "Fix login", message: "Fix the login bug" };
+  const first = await f.watcher.run("mac", start, "app-req-7", "app");
+  const again = await f.watcher.run("mac", start, "app-req-7", "app");
+  assert.equal(again.held?.id, first.held?.id);
+  assert.equal(f.watcher.held().length, 1);
+  f.fake.offline = false;
+  f.thread("th-new", "running", { id: "run-1", status: "running", requestedAt: iso(2 * MINUTE) });
+  f.at(2 * MINUTE); await f.watcher.drive();
+  const delivered = f.notices().find(notice => /is back, so Umpi sent/.test(notice.text))!;
+  assert.match(delivered.groupId, /^t3-watch:/, "the notice belongs to the new thread's watch");
+  f.sent(delivered.id, 91);
+  assert.equal(f.watcher.forMessage(91)?.threadId, "th-new", "a reply to it reaches the new thread");
+});

@@ -47,8 +47,9 @@ const FIELDS = {
 } as const;
 
 const SYMBOLS: Record<string, string> = { "₹": "INR", "RS": "INR", "RS.": "INR", "INR": "INR", "$": "USD", "US$": "USD", "€": "EUR", "£": "GBP" };
+/** A missing or unsure currency is never guessed: the amount is dropped instead. */
 function currency(value: unknown): string | undefined {
-  if (typeof value !== "string") return "INR";
+  if (typeof value !== "string") return undefined;
   const text = value.trim().toUpperCase();
   return SYMBOLS[text] ?? (/^[A-Z]{3}$/.test(text) ? text : undefined);
 }
@@ -71,7 +72,7 @@ export function mailFact(decisions: Decisions, timezone: string): MailFact {
     if (!reference) return null;
     const value = sure("amount");
     const amount = typeof value === "number" && value >= 0 ? (() => {
-      const code = currency(fields.currency.value);
+      const code = currency(sure("currency"));
       return code ? { value, currency: code, ...(kind === "spend" ? { direction: stateAnswer.choice === "credited" ? "credit" as const : "debit" as const } : {}) } : undefined;
     })() : undefined;
     if (kind === "spend" && !amount) return null;

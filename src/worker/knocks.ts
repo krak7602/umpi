@@ -4,6 +4,8 @@ import {
 } from "../shared/knock.js";
 import { StateError, type Database } from "./store.js";
 
+/** Finished knocks are kept this long for status, then removed. */
+const KEEP_MS = 7 * 86_400_000;
 type KnockStatus = "pending" | "claimed" | "done" | "snoozed" | "missed" | "expired";
 interface Knock {
   id: string; reminderId: string; text: string; intensity: ReminderIntensity; status: KnockStatus;
@@ -43,12 +45,13 @@ export class KnockStore {
     } satisfies Knock));
   }
 
-  /** Expires stale knocks and turns abandoned claims into missed attempts. */
+  /** Expires stale knocks, turns abandoned claims into missed attempts, and removes knocks finished a week ago. */
   private settle(now: number): void {
     for (const knock of this.open()) {
       if (knock.status === "claimed" && knock.claimedAt! + KNOCK_CLAIM_MS <= now) this.retryOrMiss({ ...knock }, now);
       else if (knock.status === "pending" && knock.expiresAt <= now) this.write({ ...knock, status: "expired", finishedAt: now });
     }
+    this.db.all("DELETE FROM umpi_knocks WHERE status NOT IN ('pending','claimed') AND json_extract(data,'$.finishedAt') < ?", now - KEEP_MS);
   }
   private retryOrMiss(knock: Knock, now: number): void {
     if (knock.attempt < knock.maxAttempts && now + KNOCK_RETRY_MS < knock.expiresAt) {

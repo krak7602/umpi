@@ -36,9 +36,17 @@ function editable(text: string): Parsed[] {
   let fence: string | undefined;
   for (let index = start; index < lines.length; index++) {
     const raw = lines[index]!.replace(/\r$/, "");
-    const marker = /^\s*(`{3,}|~{3,})/.exec(raw)?.[1];
-    if (marker) { if (!fence) fence = marker[0]; else if (marker[0] === fence) fence = undefined; continue; }
-    if (fence || !raw.trim() || /^\s*#{1,6}(?:\s|$)/.test(raw)) continue;
+    if (fence) {
+      // CommonMark: the closing fence uses the same character, is at least as long, and has nothing after it.
+      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(raw)?.[1];
+      if (close && close[0] === fence[0] && close.length >= fence.length) fence = undefined;
+      continue;
+    }
+    // An opening fence is at most three spaces in. A backtick fence's info text has no backticks, so a line such as
+    // "```a``` b" is inline code, not a fence.
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
+    if (open && !(open[1]![0] === "`" && open[2]!.includes("`"))) { fence = open[1]!; continue; }
+    if (!raw.trim() || /^\s*#{1,6}(?:\s|$)/.test(raw)) continue;
     const match = /^(\s*)((?:[-+*]|\d+[.)])\s+)?(\[[ xX]\]\s+)?(.*?)((?:\s*<!--.*?-->)*)\s*$/.exec(raw);
     if (!match || !match[4]!.trim()) continue;
     found.push({ index, indent: match[1]!, bullet: match[2] ?? "", box: match[3] ?? "", content: match[4]!, trail: match[5] ?? "" });
@@ -50,16 +58,21 @@ function editable(text: string): Parsed[] {
 function cleaned(text: string): string | undefined {
   const value = text.normalize("NFC").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/<!--|-->/g, "").replace(/\s+/g, " ").trim()
     .replace(/^(?:#{1,6}\s+|[-+*>]\s+|\d+[.)]\s+|\[[ xX]\]\s+)+/, "").trim();
-  return value && value.length <= MAX_NOTE_LINE_LENGTH && !/umpi-plan:/i.test(value) ? value : undefined;
+  // A leading fence marker would open a code block, which the daily-note writers also refuse.
+  return value && value.length <= MAX_NOTE_LINE_LENGTH && !/umpi-plan:/i.test(value) && !/^(?:`{3,}|~{3,})/.test(value) ? value : undefined;
 }
 
-function find(lines: Parsed[], wanted: string): Parsed[] {
+function escaped(text: string): string { return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+function find(lines: Parsed[], wanted: string, exact = false): Parsed[] {
   const target = plain(wanted.replace(/<!--.*?-->/g, "").replace(/^\s*(?:[-+*]|\d+[.)])\s+/, "").replace(/^\[[ xX]\]\s+/, ""));
   if (!target) return [];
   const same = lines.filter(line => plain(line.content) === target || plain(unmarked(line.content)) === plain(unmarked(target)));
-  if (same.length) return same;
-  // Not the whole line: the one line that contains the words.
-  return target.length >= 4 ? lines.filter(line => plain(line.content).includes(target)) : [];
+  if (same.length || exact) return same;
+  // Not the whole line: the lines that contain the words as whole words, so "plan" does not match "planter".
+  if (target.length < 4) return [];
+  const words = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped(target)}(?:$|[^\\p{L}\\p{N}])`, "u");
+  return lines.filter(line => words.test(plain(line.content)));
 }
 
 export function editNoteLine(note: string, edit: NoteLineEdit): NoteLineResult {
@@ -71,8 +84,8 @@ export function editNoteLine(note: string, edit: NoteLineEdit): NoteLineResult {
   } else if (edit.text !== undefined) return { status: "invalid", issue: "Only replace takes new text" };
   const matches = find(lines, edit.line);
   if (!matches.length) {
-    // The same replace asked twice: the line already has the new text.
-    const done = replacement ? find(lines, replacement) : [];
+    // The same replace asked twice: one line already reads exactly as the new text.
+    const done = replacement ? find(lines, replacement, true) : [];
     return done.length === 1 ? { status: "unchanged", before: done[0]!.content } : { status: "not_found" };
   }
   if (matches.length > 1) return { status: "ambiguous", matches: matches.slice(0, MAX_MATCHES_SHOWN).map(line => `${line.box}${line.content}`) };

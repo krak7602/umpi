@@ -143,3 +143,19 @@ test("the sweep removes the buttons of an expired card and of a card that no lon
   assert.deepEqual(s.cleared, [`web-request:${old.id}`, `web-request:${live.id}`]);
   assert.equal(s.requests.sweep(), 0, "each card is cleared once");
 });
+
+test("a card refuses hidden or reordering characters, and decided requests are pruned after 30 days", async t => {
+  const s = setup(t);
+  for (const why of ["Show times ‮esrever", "Venue​page", "Venue⁦page⁩"]) {
+    const asked = await s.run("request_web_links", { urls: [DATED], why });
+    assert.equal(asked.error, true, JSON.stringify(why)); assert.match(asked.value, /cannot show/);
+  }
+  assert.throws(() => s.requests.ask({ kind: "watch", sessionId: "owner", urls: [DATED], composed: [], watch: { ...WATCH, condition: "Glass Tide‮ is listed." } }), /cannot show \(U\+202E\)/);
+  assert.throws(() => s.requests.ask({ kind: "watch", sessionId: "owner", urls: [DATED], composed: [], watch: { ...WATCH, title: "Glass‍​ Tide" } }), /cannot show/);
+  const asked = JSON.parse((await s.run("request_web_links", { urls: [DATED], why: "The dated listing page" })).value) as { id: string };
+  const [, decline] = s.buttons(asked.id);
+  await s.requests.press(decline!, undefined, `web-request:${asked.id}`);
+  s.advance(24 * 29); assert.equal(s.requests.prune(), 0);
+  s.advance(24 * 2); assert.equal(s.requests.prune(), 1);
+  assert.equal(s.requests.request(asked.id), undefined);
+});

@@ -27,9 +27,15 @@ export interface T3ActionRequest {
   createdAt: string;
   decidedAt?: string;
   outcome?: string;
+  /** The tool call that asked, so a replayed call returns this request instead of sending a second card. */
+  replayKey?: string;
 }
 
 const REQUEST_HOURS = 24;
+/** Cards that wait for the owner at once; more would bury each other. */
+const MAX_PENDING = 5;
+/** Decided requests are kept this long for the app's history, then removed. */
+const KEEP_DAYS = 30;
 const PREFIX = "t3a:";
 const QUESTION = "T3 Code: may Umpi do this?\n\n";
 /**
@@ -47,7 +53,8 @@ const UNSEEN = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029\u{E0100}-\u
 /** More than two blank lines in a row, which can push text out of sight. */
 const GAP = /\n(?:[^\S\n]*\n){3}/;
 
-function unseen(text: string, label: string): void {
+/** Refuses text with a character an approval card cannot show. Web request cards use the same rule. */
+export function unseen(text: string, label: string): void {
   const found = UNSEEN.exec(text)?.[0];
   if (found !== undefined) throw new InputError(`The ${label} contains a character the approval card cannot show (U+${found.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}). Remove it and ask again.`);
 }
@@ -169,7 +176,8 @@ export class T3ActionRequests {
   private save(request: T3ActionRequest): void { this.db.all("UPDATE umpi_t3_requests SET data=? WHERE id=?", JSON.stringify(request), request.id); }
   private expire(request: T3ActionRequest): T3ActionRequest {
     if (request.status === "pending" && this.now() - Date.parse(request.createdAt) > REQUEST_HOURS * 3_600_000) {
-      request.status = "expired"; request.decidedAt = new Date(this.now()).toISOString(); this.save(request);
+      // It ended when its 24 hours ran out, not when it was next looked at.
+      request.status = "expired"; request.decidedAt = new Date(Date.parse(request.createdAt) + REQUEST_HOURS * 3_600_000).toISOString(); this.save(request);
     }
     return request;
   }
@@ -178,13 +186,20 @@ export class T3ActionRequests {
    * Asks the owner to approve an action Umpi decided on. The card shows the whole action; an action that cannot be
    * shown in full, in one message, is refused with an `InputError` that says what to change.
    */
-  request(machine: unknown, action: T3Action, why: string | undefined, threadTitle?: string): T3ActionRequest {
+  request(machine: unknown, action: T3Action, why: string | undefined, threadTitle?: string, replayKey?: string): T3ActionRequest {
+    if (replayKey) {
+      const prior = this.db.all<{ data: string }>("SELECT data FROM umpi_t3_requests WHERE json_extract(data,'$.replayKey')=? LIMIT 1", replayKey)[0];
+      if (prior) return this.expire(JSON.parse(prior.data) as T3ActionRequest);
+    }
+    this.prune();
+    if (this.pending().length >= MAX_PENDING) throw new StateError(409, `${MAX_PENDING} T3 Code requests already wait for the owner. Do not ask again; tell the owner they are waiting.`);
     const target = this.t3.pick(machine);
     const id = `t3r-${crypto.randomUUID()}`;
     // The card is written from the action as it is stored, so the two cannot differ.
     const stored = JSON.parse(JSON.stringify(action)) as T3Action;
     const request: T3ActionRequest = { id, machineId: target.id, machineLabel: target.label, ...(target.host ? { machineHost: target.host } : {}), ...(target.kind ? { machineKind: target.kind } : {}),
-      action: stored, summary: "", ...(threadTitle ? { threadTitle } : {}), ...(why ? { why } : {}), status: "pending", createdAt: new Date(this.now()).toISOString() };
+      action: stored, summary: "", ...(threadTitle ? { threadTitle } : {}), ...(why ? { why } : {}), status: "pending", createdAt: new Date(this.now()).toISOString(),
+      ...(replayKey ? { replayKey } : {}) };
     request.summary = this.card(request);
     const text = `${QUESTION}${request.summary}`;
     if (text.length > CARD_LIMIT) throw new InputError("This action is too long to show on one approval card. Shorten its text and ask again.");
@@ -195,6 +210,14 @@ export class T3ActionRequests {
     return request;
   }
   private group(id: string): string { return `t3-request:${id}`; }
+  /** Removes requests decided more than `KEEP_DAYS` ago. */
+  prune(): number {
+    this.pending();
+    const before = new Date(this.now() - KEEP_DAYS * 86_400_000).toISOString();
+    const old = this.db.all<{ id: string }>("SELECT id FROM umpi_t3_requests WHERE json_extract(data,'$.status')<>'pending' AND json_extract(data,'$.decidedAt') < ?", before);
+    if (old.length) this.db.all("DELETE FROM umpi_t3_requests WHERE json_extract(data,'$.status')<>'pending' AND json_extract(data,'$.decidedAt') < ?", before);
+    return old.length;
+  }
   /** The card a stored request must have. */
   private card(request: T3ActionRequest): string {
     return approvalCard(request.action, { label: request.machineLabel, ...(request.machineHost ? { host: request.machineHost } : {}), ...(request.machineKind ? { kind: request.machineKind } : {}) }, request.threadTitle, request.why);
@@ -319,10 +342,12 @@ export function t3ActionTools(t3: T3CodeStore, requests: T3ActionRequests, watch
       replay: "safe", async execute(input, api) { return act("answer")(input, api); } }),
     defineTool({ name: "request_t3_action", description: `Ask the owner to approve a T3 Code action you decided on yourself (not one they asked for): send a message to a thread, start a thread, stop one, or answer an agent's question. Posts the whole action with Approve and Decline buttons; Approve runs it. Fields as in t3_code_send, t3_code_start, t3_code_stop, and t3_code_answer, plus kind and why (one sentence the owner reads). The owner must read all of it on one card, so the message, task, reason, or answers can be at most ${T3_APPROVAL_TEXT_LIMIT} characters; shorten longer text or split the work.`,
       parameters: Type.Object({ kind: Type.Union([Type.Literal("send"), Type.Literal("start"), Type.Literal("stop"), Type.Literal("answer")]), machine, why: Type.String({ minLength: 1, maxLength: 300 }), ...ActionFields }, { additionalProperties: false }),
-      replay: "safe", async execute(input) {
+      replay: "safe", async execute(input, api) {
         return result(async () => {
           const body = record(input);
-          const request = requests.request(body.machine, parseAction(body), boundedText(body.why, 300, "why"), typeof body.threadTitle === "string" && body.threadTitle.trim() ? body.threadTitle.trim().slice(0, 200) : undefined);
+          // A replayed call finds the card the first call sent; it never sends a second one.
+          const request = requests.request(body.machine, parseAction(body), boundedText(body.why, 300, "why"), typeof body.threadTitle === "string" && body.threadTitle.trim() ? body.threadTitle.trim().slice(0, 200) : undefined,
+            `call:${api.callId}`);
           return { requested: true, id: request.id, machine: request.machineLabel, note: "The owner sees Approve and Decline. Do not repeat the request." };
         });
       } }),

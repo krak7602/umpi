@@ -37,6 +37,8 @@ export interface CompanionPushOptions {
   now?: () => number;
 }
 
+/** How long APNs keeps an undelivered alert for an offline device. Later alerts would be stale. */
+const ALERT_TTL_SECONDS = 15 * 60;
 type Notification = { token: string; type: "background" | "alert" | "liveactivity"; body: string };
 type SigningToken = { value: string; issuedAt: number };
 type Credentials = Required<CompanionPushConfig>;
@@ -208,7 +210,8 @@ export async function sendCompanionPush(
               "apns-topic": notification.type === "liveactivity" ? `${APNS_BUNDLE_ID}.push-type.liveactivity` : APNS_BUNDLE_ID,
               "apns-push-type": notification.type,
               "apns-priority": notification.type === "alert" ? "10" : "5",
-              "apns-expiration": "0",
+              // A visible alert may wait a short while for a device that is briefly offline; a silent wake is only useful now.
+              "apns-expiration": notification.type === "alert" ? String(Math.floor(now / 1_000) + ALERT_TTL_SECONDS) : "0",
             },
             body: notification.body,
           });

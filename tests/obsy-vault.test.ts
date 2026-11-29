@@ -117,6 +117,14 @@ test("the app's Today view reads the day's note and ticks one checklist line wit
   assert.equal((await client.setTask(DAY, 5, "Edited on the Mac", true, "tick-4")).status, "conflict", "only checklist lines can be ticked");
 });
 
+test("ticking a line in a note with Windows line ends keeps them and is not a conflict", async () => {
+  const note = "# Nov 3\r\n\r\n## Tasks\r\n- [ ] Buy oats\r\n- [ ] Sweep the porch\r\n";
+  const { client, device } = await vault({ [PATH]: note });
+  assert.equal((await client.setTask(DAY, 3, "- [ ] Buy oats", true, "tick-crlf-1")).status, "synced");
+  assert.equal((await client.setTask(DAY, 4, "- [ ] Sweep the porch\r", true, "tick-crlf-2")).status, "synced");
+  assert.equal((await device.read(PATH))!.text, note.replace("- [ ] Buy oats", "- [x] Buy oats").replace("- [ ] Sweep", "- [x] Sweep"));
+});
+
 test("a kept reader still sees edits made elsewhere since its last read", async () => {
   const { client, device } = await vault({ [PATH]: "# Day\n- [ ] One\n" });
   assert.equal((await client.readDay(DAY)).text, "# Day\n- [ ] One\n");

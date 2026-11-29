@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type { GmailSyncResult, GmailThreadSnapshot } from "../src/worker/gmail.js";
 import { BriefStore } from "../src/worker/brief-store.js";
+import { briefInputs, type BriefSources } from "../src/worker/brief-tools.js";
 import { MAIL_FACT_SCAN_VERSION, MAIL_REVIEW_BUDGET_BYTES, MailStore } from "../src/worker/mail-store.js";
 import { parseMailAccounts } from "../src/worker/mail-runtime.js";
 import { cleanEmailText } from "../src/worker/mail-text.js";
@@ -98,7 +99,10 @@ test("later mail updates one fact by key, older evidence never regresses it, and
   const dismissed = f.situation.correct({ id: corrected.id, expectedVersion: corrected.version, dismiss: true });
   assert.equal((f.situation.read() as { facts: unknown[] }).facts.length, 0);
   t.mock.timers.setTime(NOW + 1);
-  f.situation.purge(); assert.equal(f.situation.fact(dismissed.id), undefined);
+  // The dismissed fact stays as a hidden tombstone, then goes after its retention window.
+  f.situation.purge(); assert.equal(f.situation.fact(dismissed.id)?.owner?.dismissed, true);
+  assert.equal((f.situation.read() as { facts: unknown[] }).facts.length, 0);
+  f.situation.purge(NOW + 31 * 86_400_000); assert.equal(f.situation.fact(dismissed.id), undefined);
 });
 
 test("backfill re-reads already-triaged mail once for facts without re-notifying, and bulk tabs never reach the model", t => {
@@ -164,6 +168,13 @@ test("email cleaning keeps facts, drops layout noise, quoted replies, tracking l
   assert.equal(reply, "Sounds good, Thursday works.");
 });
 
+test("an underscore rule in a receipt is layout, not the start of a quoted reply", () => {
+  const receipt = cleanEmailText("Payment received\n________________\nAmount: 450 coins\nReference: TX-0042\n________________\nThank you", "");
+  assert.match(receipt, /Amount: 450 coins/); assert.match(receipt, /Reference: TX-0042/);
+  const outlook = cleanEmailText("Yes, Thursday works.\n\n________________________________\nFrom: Person <p@example.test>\nSent: Monday\nCan we meet Thursday?", "");
+  assert.equal(outlook, "Yes, Thursday works.");
+});
+
 test("the morning brief is scheduled once per local day, quiet when empty, and delivered from committed text only", t => {
   const f = fixture(t), brief = new BriefStore(f.proactive);
   assert.equal(brief.due(NOW), false);
@@ -213,6 +224,70 @@ test("a morning brief whose turn fails is retried hourly, at most three times, a
   for (let attempt = 0; attempt < 4; attempt++) { fail(); f.time(Date.now() + 60 * 60_000); }
   f.proactive.drive(Date.now(), false, { telegram: "review" });
   assert.equal(f.proactive.runForSession("review"), undefined); assert.equal(brief.brief("2027-04-17")?.status, "requested");
+});
+
+test("a dismissed fact survives purge as a tombstone, so a re-backfill of its mail cannot bring it back", t => {
+  const f = fixture(t), source = { account: "primary", threadId: "thread-lamp", webUrl: "https://mail.google.com/mail/#all/thread-lamp", receivedAt: "2027-04-14T09:00:00.000Z" };
+  const order = { kind: "order", key: "lamp store 991", title: "Desk lamp", state: "shipped", counterparty: "Lamp Store" };
+  const fact = f.situation.observe(order, source, NOW);
+  f.situation.correct({ id: fact.id, expectedVersion: fact.version, dismiss: true }, NOW);
+  for (const later of [NOW + 2 * 86_400_000, NOW + 20 * 86_400_000]) {
+    f.situation.purge(later);
+    assert.ok(f.situation.fact(fact.id), "the tombstone is kept within its retention window");
+    f.situation.observe(order, source, later);
+    assert.equal(f.situation.active(["order"], later).length, 0);
+    assert.equal((f.situation.read({}, later) as { facts: unknown[] }).facts.length, 0);
+  }
+  f.situation.purge(NOW + 31 * 86_400_000);
+  assert.equal(f.situation.fact(fact.id), undefined, "the tombstone is removed after its retention window");
+});
+
+test("a model relevance hint can shorten a fact's life but never extend it past the code-owned policy", t => {
+  const f = fixture(t), source = { account: "primary", threadId: "thread-hint", webUrl: "https://mail.google.com/mail/#all/thread-hint", receivedAt: "2027-04-14T09:00:00.000Z" };
+  // An account alert is relevant for 7 days after it is observed.
+  const long = f.situation.observe({ kind: "account", key: "login alert 1", title: "New sign-in", state: "notice", relevantUntil: "2027-10-01T00:00:00Z" }, source, NOW);
+  assert.equal(long.relevantUntil, "2027-04-21T09:00:00.000Z");
+  const short = f.situation.observe({ kind: "account", key: "login alert 2", title: "New sign-in", state: "notice", relevantUntil: "2027-04-17T00:00:00Z" }, source, NOW);
+  assert.equal(short.relevantUntil, "2027-04-17T00:00:00.000Z");
+});
+
+test("situation facts sort in one total order: urgency, soonest due date, newest evidence", t => {
+  const f = fixture(t), source = (id: string, at: string) => ({ account: "primary", threadId: id, webUrl: `https://mail.google.com/mail/#all/${id}`, receivedAt: at });
+  const add = (key: string, at: string, dueAt?: string) => f.situation.observe({ kind: "update", key, title: key, state: "open", ...(dueAt ? { dueAt } : {}) }, source(key, at), NOW);
+  add("no due newer", "2027-04-14T12:00:00Z");
+  add("due later", "2027-04-10T12:00:00Z", "2027-04-20T00:00:00+05:30");
+  add("no due older", "2027-04-12T12:00:00Z");
+  add("due sooner offset", "2027-04-11T12:00:00Z", "2027-04-19T23:00:00-05:00");
+  add("due sooner", "2027-04-13T12:00:00Z", "2027-04-18T00:00:00Z");
+  const titles = (f.situation.read({ kinds: ["update"] }) as { facts: { title: string }[] }).facts.map(fact => fact.title);
+  assert.deepEqual(titles, ["due sooner", "due later", "due sooner offset", "no due newer", "no due older"]);
+});
+
+test("disabling the morning brief cancels its review, and the brief lists only facts it can show", async t => {
+  const f = fixture(t), brief = new BriefStore(f.proactive);
+  brief.configure({ expectedVersion: 1, enabled: true, time: "03:30" }, "owner", NOW);
+  brief.configure({ expectedVersion: 2, enabled: false }, "owner", NOW);
+  assert.equal(f.proactive.commitment("morning-brief")?.status, "cancelled");
+  assert.throws(() => brief.requestNow(NOW), /Enable the morning brief/);
+  brief.configure({ expectedVersion: 3, enabled: true }, "owner", NOW);
+  assert.equal(f.proactive.commitment("morning-brief")?.status, "active");
+
+  const source = { account: "primary", threadId: "thread-brief", webUrl: "https://mail.google.com/mail/#all/thread-brief", receivedAt: "2027-04-14T09:00:00.000Z" };
+  const shown = f.situation.observe({ kind: "order", key: "shop 12", title: "Bookshelf", state: "shipped" }, source, NOW);
+  const hidden = f.situation.observe({ kind: "order", key: "shop 13", title: "Plant pot", state: "shipped" }, source, NOW);
+  f.situation.correct({ id: hidden.id, expectedVersion: hidden.version, dismiss: true }, NOW);
+  const cafe = f.situation.observe(spend("s1", "UPI 7781", 120), source, NOW);
+  f.owner.createReminder("later", "Call the plumber", new Date(NOW + 30 * 3_600_000).toISOString(), "telegram");
+  f.owner.createReminder("sooner", "Water the herbs", new Date(NOW + 2 * 3_600_000).toISOString(), "telegram");
+  brief.requestNow(NOW);
+  f.proactive.drive(NOW, false, { telegram: "review" });
+  const run = f.proactive.runForSession("review")!; f.owner.submitted(run.operationId);
+  const sources = { brief, situation: f.situation, mail: f.mail, calendarCredentials: () => undefined,
+    planning: { read: () => ({ plan: null, brief: null }) } } as unknown as BriefSources;
+  const inputs = await briefInputs(sources, "review", NOW) as { changedSinceLastBrief: string[]; reminders: { text: string }[] };
+  assert.deepEqual(inputs.changedSinceLastBrief, [shown.id]);
+  assert.ok(!inputs.changedSinceLastBrief.includes(cafe.id));
+  assert.deepEqual(inputs.reminders.map(item => item.text), ["Water the herbs", "Call the plumber"]);
 });
 
 test("situation and brief control routes are owner-only and exact-method", async () => {

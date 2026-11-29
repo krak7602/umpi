@@ -449,3 +449,124 @@ test("pending questions keep their choices", async t => {
   assert.deepEqual(read.requests[0]!.questions[0]!.options, [{ label: "SQLite in memory", description: "Fast", value: "sqlite" }, { label: "Postgres" }]);
   assert.equal(read.requests[0]!.questions[0]!.header, "DB");
 });
+
+test("an address under Umpi's cloud machine domain cannot be added", () => {
+  assert.throws(() => machineUrl("https://t3-abc.cloud.umpi.internal/mcp"), /cloud machines/);
+  assert.throws(() => machineUrl("https://T3-ABC.Cloud.Umpi.Internal./mcp"), /cloud machines/);
+});
+
+test("approval discovery never follows the machine's answers to internal or tailnet hosts", async t => {
+  const t3 = fakeT3(), reached: string[] = [];
+  for (const target of ["https://t3-other.cloud.umpi.internal", "https://another-mac.example.ts.net", "http://plain.example", "https://10.0.0.8"]) {
+    const fetcher = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = new URL(new Request(input, init).url);
+      if (url.origin !== ORIGIN) { reached.push(url.href); return new Response("{}", { status: 500 }); }
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") return Response.json({ resource: `${ORIGIN}/mcp`, authorization_servers: [target] });
+      return t3.fetcher(input, init);
+    };
+    const store = new T3CodeStore(database(t), fetcher);
+    await assert.rejects(store.add({ url: `${ORIGIN}/mcp` }, UMPI), { status: 502 });
+  }
+  assert.deepEqual(reached, [], "no request left the machine's own origin");
+});
+
+test("Umpi's own cloud machines do not count against the machine limit", async t => {
+  const t3 = fakeT3();
+  const store = new T3CodeStore(database(t), t3.fetcher);
+  for (let index = 0; index < 6; index++) store.registerCloud(`t3-cloud-${index}`, `Cloud ${index}`, `cloud-token-${index}`);
+  const started = await store.add({ url: `${ORIGIN}/mcp` }, UMPI);
+  assert.equal(started.machine.status, "pending");
+});
+
+test("a repeated approval callback cannot undo the first one's connection", async t => {
+  const t3 = fakeT3();
+  const store = new T3CodeStore(database(t), t3.fetcher);
+  const started = await store.add({ url: `${ORIGIN}/mcp` }, UMPI);
+  const back = t3.approve(started.authorizeUrl);
+  const state = back.searchParams.get("state")!, code = back.searchParams.get("code")!;
+  const [first, second] = await Promise.all([store.finish(state, code, undefined), store.finish(state, code, undefined)]);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, false);
+  assert.match(second.message, /not current/);
+  assert.equal(store.list()[0]!.status, "connected");
+  assert.equal((await store.threads(started.machine.id)).threads.length, 2, "the first callback's token still works");
+});
+
+test("a 403 for one call keeps the machine connected; only a 401 asks for approval again", async t => {
+  const t3 = fakeT3();
+  let forbid = false;
+  const fetcher = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(new Request(input, init).url);
+    if (forbid && url.pathname === "/mcp" && (init?.method ?? "GET") === "POST") return Response.json({ error: "insufficient_scope" }, { status: 403 });
+    return t3.fetcher(input, init);
+  };
+  const store = new T3CodeStore(database(t), fetcher);
+  const started = await store.add({ url: `${ORIGIN}/mcp` }, UMPI);
+  const back = t3.approve(started.authorizeUrl);
+  await store.finish(back.searchParams.get("state")!, back.searchParams.get("code")!, undefined);
+  forbid = true;
+  await assert.rejects(store.threads(started.machine.id), /access level/);
+  assert.equal(store.list()[0]!.status, "connected");
+  forbid = false;
+  assert.equal((await store.threads(started.machine.id)).threads.length, 2);
+});
+
+test("a latest read that cannot reach the end of a thread says more follows", async t => {
+  const t3 = fakeT3();
+  const fetcher = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init);
+    if (new URL(request.url).pathname === "/mcp" && request.method === "POST") {
+      const message = await request.clone().json() as { id?: number; method: string; params?: { name: string; arguments: Record<string, unknown> } };
+      if (message.method === "tools/call" && message.params?.name === "t3_thread_read") {
+        // A thread that keeps growing: every page says more follows.
+        const after = Number(message.params.arguments.afterPosition ?? -1), count = Number(message.params.arguments.limit);
+        const items = Array.from({ length: count }, (_, index) => ({ position: after + 1 + index, type: "assistant_message", createdBy: "agent", text: `step ${after + 1 + index}`, textTruncated: false }));
+        const body = { thread: { threadId: "th-1", title: "Busy", status: "running", itemCount: 100_000 }, items, nextPosition: after + 1 + count, hasMore: true };
+        return Response.json({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: JSON.stringify(body) }] } });
+      }
+    }
+    return t3.fetcher(input, init);
+  };
+  const store = new T3CodeStore(database(t), fetcher);
+  const started = await store.add({ url: `${ORIGIN}/mcp` }, UMPI);
+  const back = t3.approve(started.authorizeUrl);
+  await store.finish(back.searchParams.get("state")!, back.searchParams.get("code")!, undefined);
+  const latest = await store.read(started.machine.id, "th-1", { latest: true, limit: 3 });
+  assert.equal(latest.hasMore, true);
+  assert.equal(latest.messages.length, 3);
+});
+
+test("a replayed request_t3_action returns its first card, and at most five cards wait at once", async t => {
+  const { db, store } = await connected(t);
+  const { Store } = await import("../src/worker/store.js");
+  const { T3ActionRequests, t3ActionTools } = await import("../src/worker/t3-actions.js");
+  let now = Date.parse("2026-11-03T10:00:00Z");
+  const owner = new Store(db), requests = new T3ActionRequests(db, owner, store, () => now);
+  const tool = t3ActionTools(store, requests).find(item => item.name === "request_t3_action")!;
+  const call = async (callId: string, message: string) => {
+    const result = await tool.execute({ kind: "send", threadId: "th-1", message, why: "The thread is idle." }, { callId } as never, undefined as never);
+    return { error: result.isError === true, text: (result.content![0] as { text: string }).text };
+  };
+  const first = JSON.parse((await call("call-1", "Run the tests")).text) as { id: string };
+  assert.equal(JSON.parse((await call("call-1", "Run the tests")).text).id, first.id, "the replay finds the same request");
+  assert.equal(owner.deliveries().filter(delivery => delivery.groupId.startsWith("t3-request:")).length, 1, "one card");
+  for (let index = 2; index <= 5; index++) assert.equal((await call(`call-${index}`, `Step ${index}`)).error, false);
+  const sixth = await call("call-6", "Step 6");
+  assert.equal(sixth.error, true); assert.match(sixth.text, /5 T3 Code requests already wait/);
+  // Decided requests are removed after 30 days.
+  const [, decline] = owner.deliveries(`t3-request:${first.id}`)[0]!.replyMarkup!.inline_keyboard[0]!.map(button => button.callback_data);
+  await requests.press(decline!, undefined, `t3-request:${first.id}`);
+  now += 32 * 86_400_000;
+  assert.equal(requests.prune(), 5, "the declined one and the four that expired");
+  assert.equal(requests.recent().length, 0);
+});
+
+test("a tailnet address on another port is refused before it is sent, as the bridge would refuse it", async () => {
+  const { tailnetFetch, isTailnetUrl } = await import("../src/worker/tailnet-fetch.js");
+  const seen: string[] = [];
+  const via = tailnetFetch(() => ({ async fetch(request: Request) { seen.push(request.headers.get("x-umpi-target")!); return new Response("ok"); } }), async input => { seen.push(`direct ${new Request(input).url}`); return new Response("ok"); });
+  await assert.rejects(via("https://mac.example.ts.net:3773/mcp"), /port 443 only/);
+  await via("https://mac.example.ts.net:443/mcp");
+  assert.deepEqual(seen, ["https://mac.example.ts.net/mcp"]);
+  assert.equal(isTailnetUrl(new URL("https://mac.example.ts.net:8443/mcp")), false);
+});

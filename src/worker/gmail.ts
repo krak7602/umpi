@@ -183,8 +183,11 @@ function labels(value: unknown): Set<string> {
   if (!Array.isArray(value) || value.some(label => typeof label !== "string" || label.length > 128)) throw new Error("Invalid Gmail labels");
   return new Set(value as string[]);
 }
+/** Matches the bounded full-message read, so any body part that fits in the response can be decoded. */
+const MAIL_BODY_PART_LIMIT = 393_216;
 function decodeBody(value: unknown): string {
-  if (typeof value !== "string" || value.length > 131_072 || !/^[A-Za-z0-9_-]*$/.test(value)) return "";
+  // Gmail uses RFC 4648 base64url; some parts keep the optional "=" padding.
+  if (typeof value !== "string" || value.length > MAIL_BODY_PART_LIMIT || !/^[A-Za-z0-9_-]*={0,2}$/.test(value)) return "";
   try { return decoder.decode(Buffer.from(value, "base64url")); } catch { return ""; }
 }
 function bodyParts(payload: unknown, parts = { plain: [] as string[], html: [] as string[] }, depth = 0): { plain: string[]; html: string[] } {
@@ -323,11 +326,16 @@ async function candidateMessageIds(api: GmailClient, request: GmailSyncRequest):
 async function threadSnapshot(api: GmailClient, threadId: string, cutoff: number): Promise<GmailThreadSnapshot | undefined> {
   const query = threadMetadataQuery();
   const response = await api.get(`/threads/${encodeURIComponent(threadId)}`, query, 2_097_152);
-  if (!response.response.ok) return;
+  // Only a deleted thread is skipped. Rate limits, server errors, and lost authorization make the pass incomplete.
+  if (response.response.status === 404) return;
+  if (!response.response.ok) throw new Error(`Gmail thread is unavailable (HTTP ${response.response.status})`);
   const data = object(response.value);
   if (!Array.isArray(data.messages)) throw new Error("Invalid Gmail thread");
-  const all = (data.messages as unknown[]).map(metadata).sort((a, b) => a.sentAt.localeCompare(b.sentAt) || a.id.localeCompare(b.id));
-  const incoming = all.filter(message => !message.labels.has("SENT"));
+  // Drafts were never sent, and trash or spam is not mail the owner is waiting on.
+  const all = (data.messages as unknown[]).map(metadata).filter(message => !message.labels.has("DRAFT"))
+    .filter(message => message.labels.has("SENT") || (!message.labels.has("TRASH") && !message.labels.has("SPAM")))
+    .sort((a, b) => a.sentAt.localeCompare(b.sentAt) || a.id.localeCompare(b.id));
+  const incoming = all.filter(message => !message.labels.has("SENT") && !message.labels.has("DRAFT") && !message.labels.has("TRASH") && !message.labels.has("SPAM"));
   const latestIncoming = incoming.at(-1);
   if (!latestIncoming || Date.parse(latestIncoming.sentAt) < cutoff) return;
   const outgoing = all.filter(message => message.labels.has("SENT"));
@@ -345,7 +353,9 @@ async function threadSnapshot(api: GmailClient, threadId: string, cutoff: number
   const decisiveIndex = selected.findIndex(message => message.id === decisive.id);
   if (decisiveIndex >= 0) {
     try {
-      const full = await api.get(`/messages/${encodeURIComponent(decisive.id)}`, new URLSearchParams({ format: "full" }), 393_216);
+      const full = await api.get(`/messages/${encodeURIComponent(decisive.id)}`, new URLSearchParams({ format: "full" }), MAIL_BODY_PART_LIMIT);
+      // A deleted message keeps its snippet. Any other failure stops the pass, so the cursor stays before this mail.
+      if (!full.response.ok && full.response.status !== 404) throw new Error(`Gmail message body is unavailable (HTTP ${full.response.status})`);
       if (full.response.ok) {
         const value = object(full.value), parsed = metadata(value);
         contexts[decisiveIndex] = { ...context(parsed), excerpt: bodyText(value.payload) || parsed.excerpt };
@@ -390,11 +400,13 @@ export async function readGmailChanges(credentials: string | undefined, request:
     if (candidates.expired) { result.status = "cursor_expired"; issue("Gmail incremental history expired; explicit bounded re-bootstrap is required."); return result; }
     const metadataRows = await mapConcurrent(candidates.ids, 8, async id => {
       const response = await api.get(`/messages/${encodeURIComponent(id)}`, metadataQuery(), 131_072);
-      return response.response.ok ? metadata(response.value) : undefined;
+      if (response.response.status === 404) return undefined;
+      if (!response.response.ok) throw new Error(`Gmail message is unavailable (HTTP ${response.response.status})`);
+      return metadata(response.value);
     });
     const newest = new Map<string, Metadata>();
     for (const item of metadataRows) {
-      if (!item || (!item.labels.has("INBOX") && !item.labels.has("SENT"))) continue;
+      if (!item || item.labels.has("DRAFT") || (!item.labels.has("INBOX") && !item.labels.has("SENT"))) continue;
       const previous = newest.get(item.threadId);
       if (!previous || previous.sentAt < item.sentAt) newest.set(item.threadId, item);
     }
@@ -408,6 +420,8 @@ export async function readGmailChanges(credentials: string | undefined, request:
     if (candidates.continuation) issue("Gmail scan has more bounded batches; durable progress will continue.");
     return result;
   } catch (error) {
+    // An incomplete pass never carries a cursor or continuation forward.
+    result.historyId = null; result.continuation = null; result.threads = [];
     const safeDetail = error instanceof Error && /^(?:Gmail|Invalid Gmail|Missing Gmail)/.test(error.message) ? error.message : null;
     issue(safeDetail ? `${safeDetail}.` : "Gmail could not be read within the bounded sync attempt.");
     return result;

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { JobCompletion } from "../src/shared/protocol.js";
-import { startCommand, type RunningCommand } from "../src/mac/command.js";
+import { commandEnvironment, startCommand, type RunningCommand } from "../src/mac/command.js";
 
 // Real short shell commands. The stop logic reads macOS `ps` and `lsof`, and the children are Perl one-liners.
 const skip = process.platform !== "darwin" ? "needs macOS ps and lsof"
@@ -128,4 +128,11 @@ test("cancel and timeout still act after the shell exited", { skip }, async t =>
   assert.equal(second.status, "failed");
   assert.match(second.output, /Command exceeded its timeout/);
   assert.deepEqual(f.left(), []);
+});
+
+test("an approved command gets no executor credentials, provider keys, or preload hooks", () => {
+  const env = commandEnvironment({ PATH: "/usr/bin", HOME: "/Users/example", LANG: "en_US.UTF-8", UMPI_EXECUTOR_TOKEN: "x", TELEGRAM_BOT_TOKEN: "x",
+    APNS_KEY_ID: "x", ANTHROPIC_API_KEY: "x", CLOUDFLARE_API_TOKEN: "x", GITHUB_TOKEN: "x", OPENAI_API_KEY: "x", MY_SERVICE_SECRET: "x",
+    NODE_OPTIONS: "--require x", DYLD_INSERT_LIBRARIES: "x" });
+  assert.deepEqual(env, { PATH: "/usr/bin", HOME: "/Users/example", LANG: "en_US.UTF-8" });
 });

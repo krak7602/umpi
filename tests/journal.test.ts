@@ -224,3 +224,62 @@ test("edit_daily_note is for the owner's own conversation, validates its input, 
   assert.deepEqual(await call({ line: "Call the landlord", action: "replace", text: "Call the landlady" }, "owner", "task-2"), first);
   assert.equal(f.edits.length, 1, "the replayed call did not write again");
 });
+
+test("add_to_daily_note checks its section and queues a replayed call once", async t => {
+  const f = fixture(t);
+  f.journal.store.configure({ expectedVersion: 1, closeOut: false, checkIns: [] });
+  f.notes.set("2027-04-15", "# Apr 15th, 2027\n\n## Plan\n\n### Schedule\n\n### Tasks\n\n## Done / changed\n\n## Notes\n");
+  const tool = journalTools(f.journal, id => id === "background").find(item => item.name === "add_to_daily_note")!;
+  const call = async (input: object, taskId = "task-1") => {
+    const result = await tool.execute(input, { conversationId: "owner", taskId } as unknown as ToolExecutionApi, BACKGROUND_CONTEXT);
+    return { error: result.isError === true, text: (result.content![0] as { text: string }).text };
+  };
+  assert.match((await call({ text: "Sneaky", section: "coverage" })).text, /section must be/);
+  assert.throws(() => f.journal.add("2027-04-15", "umpi" as never, "Sneaky"), /section must be/);
+  const first = await call({ text: "Buy fresh basil", section: "tasks" }, "task-7");
+  assert.equal(first.error, false);
+  assert.deepEqual(await call({ text: "Buy fresh basil", section: "tasks" }, "task-7"), first);
+  assert.equal(f.journal.store.queued().length, 1, "the replayed call queued nothing new");
+  await f.drive();
+  assert.equal(f.notes.get("2027-04-15")!.match(/Buy fresh basil/g)?.length, 1);
+});
+
+test("one malformed queued line is set aside and the rest of the day is still written", async t => {
+  const f = fixture(t);
+  f.journal.store.configure({ expectedVersion: 1, closeOut: false, checkIns: [] });
+  f.notes.set("2027-04-15", "# Apr 15th, 2027\n\n## Plan\n\n### Schedule\n\n### Tasks\n\n## Done / changed\n\n## Notes\n");
+  f.journal.add("2027-04-15", "tasks", "Repot the fern", NOW);
+  // A row written by an older build with a key the note format refuses.
+  f.owner.db.all("INSERT INTO umpi_journal_entries VALUES (?,?,?,?)", "bad--key", "2027-04-15", "queued",
+    JSON.stringify({ key: "bad--key", day: "2027-04-15", section: "tasks", text: "Broken line", urgent: true, status: "queued", attempts: 0, issue: null, createdAt: NOW, updatedAt: NOW }));
+  await f.drive();
+  assert.match(f.notes.get("2027-04-15")!, /- \[ \] Repot the fern <!--/);
+  assert.doesNotMatch(f.notes.get("2027-04-15")!, /Broken line/);
+  assert.deepEqual(f.journal.store.queued(), []);
+  assert.deepEqual((f.journal.store.status() as { entries: Record<string, number> }).entries, { failed: 1, written: 1 });
+});
+
+test("a close-out whose read fails is retried, not marked done", async t => {
+  const f = fixture(t);
+  f.situation.observe({ kind: "order", key: "shop 9", title: "Garden gloves", state: "delivered", happenedAt: "2027-04-14T11:00:00+05:30" }, source, NOW);
+  const original = f.situation.changedBetween.bind(f.situation);
+  let failures = 1;
+  t.mock.method(f.situation, "changedBetween", (start: number, end: number) => { if (failures-- > 0) throw new Error("synthetic read failure"); return original(start, end); });
+  await f.drive();
+  assert.equal(f.notes.get("2027-04-14"), undefined);
+  assert.equal(f.journal.store.mark("closeout:2027-04-14"), undefined);
+  assert.equal(f.journal.nextDue(NOW), NOW + 10 * 60_000, "retried after the retry interval, not at once");
+  await f.drive(NOW + 10 * 60_000);
+  assert.match(f.notes.get("2027-04-14")!, /Delivered: Garden gloves/);
+  assert.ok(f.journal.store.mark("closeout:2027-04-14"));
+});
+
+test("check-in times keep their local wall time across a DST change", async t => {
+  const f = fixture(t);
+  // The journal reads the owner's timezone from proactive settings; a New York owner on the first day of daylight time.
+  const zoned = new JournalRuntime(f.journal.store, new ProactiveStore(f.owner, "America/New_York"), {
+    vault: () => undefined, planning: new PlanningStore(new ProactiveStore(f.owner, "America/New_York"), "America/New_York"), situation: f.situation,
+    mail: new MailStore(new ProactiveStore(f.owner, "America/New_York")), calendarCredentials: () => undefined, ownedCommitment: () => false, track: () => {}, wake: async () => {},
+  });
+  assert.equal((zoned as unknown as { at(day: string, time: string): number }).at("2027-03-14", "13:00"), Date.parse("2027-03-14T17:00:00Z"));
+});

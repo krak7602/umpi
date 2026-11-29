@@ -78,7 +78,8 @@ async function calendarEvent(calendar: string, value: unknown): Promise<Calendar
   const allDay = typeof startData.date === "string";
   const start = eventDate(allDay ? startData.date : startData.dateTime, allDay);
   const end = eventDate(allDay ? endData.date : endData.dateTime, allDay);
-  if (allDay ? end <= start : Date.parse(end) <= Date.parse(start)) throw new Error("Invalid calendar interval");
+  // A zero-duration timed event (a deadline or a reminder slot) is valid; an all-day end date is exclusive.
+  if (allDay ? end <= start : Date.parse(end) < Date.parse(start)) throw new Error("Invalid calendar interval");
   if (data.summary !== undefined && typeof data.summary !== "string") throw new Error("Invalid calendar title");
   const title = typeof data.summary === "string" && data.summary.trim() ? data.summary.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim() : "Untitled event";
   const result: CalendarEvent = { id: await identity(calendar, data.id), title, start, end, allDay, status: data.status };
@@ -89,18 +90,60 @@ async function calendarEvent(calendar: string, value: unknown): Promise<Calendar
   return result;
 }
 
+/** Shown when a shared calendar hides an event's details. The event itself is still present. */
+export const PRIVATE_DETAILS_ISSUE = "Some event details are private or unavailable.";
+
+/** Sort key for mixed all-day ("YYYY-MM-DD") and timed events: the local start instant. */
+function startInstant(event: CalendarEvent, timezone: string): number {
+  return event.allDay ? Date.parse(planningDayBounds(event.start, timezone).start) : Date.parse(event.start);
+}
+
+/** Google's timeMin/timeMax overlap rule, plus zero-duration events at their start instant. */
+function overlaps(event: CalendarEvent, day: string, bounds: { start: number; end: number }): boolean {
+  if (event.allDay) return event.start <= day && day < event.end;
+  const start = Date.parse(event.start), end = Date.parse(event.end);
+  return start < bounds.end && (end > bounds.start || (end === start && start >= bounds.start));
+}
+
 /** One refresh owner, one attempt, no retries. Issues never contain remote response text or identifiers. */
 export async function readCalendarDay(
   credentials: string | undefined, day: string, timezone: string, now = Date.now(), fetcher: typeof fetch = fetch,
 ): Promise<CalendarSnapshot> {
-  const snapshot: CalendarSnapshot = { day, timezone, checkedAt: new Date(now).toISOString(), coverage: "unavailable", events: [], issues: [] };
-  const issue = (message: string) => { if (!snapshot.issues.includes(message)) snapshot.issues.push(message); };
-  let bounds: { start: string; end: string };
-  try { bounds = planningDayBounds(day, timezone); }
-  catch { issue("Calendar day or timezone is invalid."); return snapshot; }
+  return (await readCalendarDays(credentials, day, 1, timezone, now, fetcher))[0]!;
+}
+
+/**
+ * One token refresh, one calendar list, and one events query per calendar for the whole window.
+ * Events are split into local days here. An issue tied to one event applies only to the days it covers.
+ */
+export async function readCalendarDays(
+  credentials: string | undefined, firstDay: string, dayCount: number, timezone: string, now = Date.now(), fetcher: typeof fetch = fetch,
+): Promise<CalendarSnapshot[]> {
+  const checkedAt = new Date(now).toISOString();
+  const count = Number.isSafeInteger(dayCount) && dayCount >= 1 ? dayCount : 1;
+  const issues: { message: string; days?: Set<string> }[] = [];
+  const issue = (message: string, days?: string[]) => {
+    const existing = issues.find(item => item.message === message);
+    if (!days) { if (existing) delete existing.days; else issues.push({ message }); return; }
+    if (!existing) issues.push({ message, days: new Set(days) });
+    else if (existing.days) for (const day of days) existing.days.add(day);
+  };
+  let days: { day: string; start: number; end: number; bounds: { start: string; end: string } }[] = [];
+  const finish = (events: CalendarEvent[], readablePages: number): CalendarSnapshot[] => (days.length ? days : [{ day: firstDay, start: 0, end: 0 }]).map(range => {
+    const dayIssues = issues.filter(item => !item.days || item.days.has(range.day)).map(item => item.message);
+    return { day: range.day, timezone, checkedAt, events: events.filter(event => overlaps(event, range.day, range)),
+      issues: dayIssues, coverage: readablePages === 0 ? "unavailable" : dayIssues.length ? "partial" : "complete" };
+  });
+  try {
+    days = Array.from({ length: count }, (_, offset) => {
+      const day = shiftPlanningDay(firstDay, offset), bounds = planningDayBounds(day, timezone);
+      return { day, start: Date.parse(bounds.start), end: Date.parse(bounds.end), bounds };
+    });
+  } catch { issue("Calendar day or timezone is invalid."); return finish([], 0); }
+  const windowStart = days[0]!.bounds.start, windowEnd = days.at(-1)!.bounds.end;
   let auth: CalendarCredentials;
   try { auth = parseCalendarCredentials(JSON.parse(credentials ?? "null")); }
-  catch { issue("Calendar authorization is missing or invalid."); return snapshot; }
+  catch { issue("Calendar authorization is missing or invalid."); return finish([], 0); }
   const signal = AbortSignal.timeout(45_000);
   let access: string;
   try {
@@ -112,7 +155,7 @@ export async function readCalendarDay(
     const token = object(await response.json());
     if (!secret(token.access_token)) throw new Error();
     access = token.access_token;
-  } catch { issue("Calendar authorization could not be refreshed."); return snapshot; }
+  } catch { issue("Calendar authorization could not be refreshed."); return finish([], 0); }
   const get = async (url: URL) => {
     const response = await fetcher(url, { method: "GET", redirect: "manual", signal, headers: { Authorization: `Bearer ${access}` } });
     if (!response.ok) throw new Error();
@@ -139,8 +182,9 @@ export async function readCalendarDay(
     }
     if (!listComplete) issue("Calendar list pagination exceeded the read limit.");
   } catch { issue("Calendar list could not be fully read."); }
-  if (!calendars.size) { issue("No readable selected calendars were found."); return snapshot; }
+  if (!calendars.size) { issue("No readable selected calendars were found."); return finish([], 0); }
   const events = new Map<string, CalendarEvent>();
+  const coveredDays = (event: CalendarEvent) => days.filter(range => overlaps(event, range.day, range)).map(range => range.day);
   let readablePages = 0;
   for (const [id, role] of calendars) {
     if (!Object.hasOwn(READ_ROLES, role)) { issue("Some selected calendars expose no event details."); continue; }
@@ -151,7 +195,7 @@ export async function readCalendarDay(
       for (let index = 0; index < EVENT_PAGES; index++) {
         const url = new URL(`${API}/calendars/${encodeURIComponent(id)}/events`);
         url.search = new URLSearchParams({
-          timeMin: bounds.start, timeMax: bounds.end, timeZone: timezone, singleEvents: "true", orderBy: "startTime",
+          timeMin: windowStart, timeMax: windowEnd, timeZone: timezone, singleEvents: "true", orderBy: "startTime",
           showDeleted: "false", maxResults: String(PAGE_SIZE), maxAttendees: "1",
           fields: "nextPageToken,accessRole,items(id,status,summary,start(date,dateTime),end(date,dateTime),htmlLink,visibility,attendees(self,responseStatus))",
         }).toString();
@@ -166,7 +210,7 @@ export async function readCalendarDay(
             const event = await calendarEvent(id, data);
             if (!event) continue;
             if ((effectiveRole === "reader" || effectiveRole === "writerWithoutPrivateAccess") && (data.visibility === "private" || data.summary === undefined)) {
-              issue("Some event details are private or unavailable.");
+              issue(PRIVATE_DETAILS_ISSUE, coveredDays(event));
               if (data.summary === undefined) event.title = "Busy (details unavailable)";
             }
             events.set(event.id, event);
@@ -180,7 +224,6 @@ export async function readCalendarDay(
       if (!complete && next) issue("Calendar event pagination exceeded the read limit.");
     } catch { issue("Some selected calendar events could not be fetched."); }
   }
-  snapshot.events = [...events.values()].sort((a, b) => a.start.localeCompare(b.start) || a.id.localeCompare(b.id));
-  snapshot.coverage = readablePages === 0 ? "unavailable" : snapshot.issues.length ? "partial" : "complete";
-  return snapshot;
+  const sorted = [...events.values()].sort((a, b) => startInstant(a, timezone) - startInstant(b, timezone) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return finish(sorted, readablePages);
 }

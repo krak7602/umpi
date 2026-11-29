@@ -108,6 +108,8 @@ export function githubRemote(value: string): { remote: string; name: string } {
   const text = value.trim().replace(/\.git$/, "");
   const match = /^(?:git@github\.com:|https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)?([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(text);
   if (!match) throw new InputError("repo must be owner/name or a GitHub address");
+  // A path segment such as ".." would leave the clone's folder or name another repository.
+  if ([match[1]!, match[2]!].some(part => /^\.+$/.test(part) || part.includes(".."))) throw new InputError("repo must be owner/name or a GitHub address");
   return { remote: `git@github.com:${match[1]}/${match[2]}.git`, name: match[2]! };
 }
 

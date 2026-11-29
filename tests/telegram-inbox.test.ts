@@ -289,6 +289,35 @@ test("a rejected Core receipt retains real speech and schedules only same-ID del
   assert.equal(f.store.pendingOperations()[0]!.requestId, "voice-1");
 });
 
+test("a message that can never be admitted stops retrying, tells the owner, and releases later messages", async t => {
+  let calls = 0;
+  const f = fixture(t, { deliver: async input => {
+    if (input.id === "stuck") { calls++; throw new Error("synthetic admission failure"); }
+    return f.store.admit(input.id, input.text, "telegram", "telegram-session").id;
+  } });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-03-02T00:00:00Z") });
+  await f.inbox.accept({ kind: "message", id: "stuck", text: "First message" });
+  await f.inbox.accept({ kind: "message", id: "later", text: "Second message" });
+  for (let round = 0; round < 40 && f.inbox.hasPending(); round++) {
+    await f.drain();
+    t.mock.timers.setTime(Math.max(Date.now(), f.inbox.nextDue() ?? Date.now()));
+  }
+  assert.equal(calls, 12, "bounded retries");
+  assert.equal(f.inbox.hasPending(), false);
+  assert.match(f.store.deliveries("telegram-inbox-error:stuck")[0]!.text, /could not be passed to the assistant/);
+  assert.equal(f.store.pendingOperations().map(op => op.requestId).join(), "later");
+});
+
+test("admission that refuses the input itself fails at once instead of retrying", async t => {
+  let calls = 0;
+  const f = fixture(t, { deliver: async () => { calls++; throw new StateError(403, "synthetic refusal"); } });
+  await f.inbox.accept({ kind: "message", id: "refused", text: "Hello" });
+  await f.drain();
+  assert.equal(calls, 1);
+  assert.equal(f.inbox.hasPending(), false);
+  assert.match(f.store.deliveries("telegram-inbox-error:refused")[0]!.text, /could not be passed/);
+});
+
 test("owner diagnostics are bounded and exclude message, caption, Telegram file IDs and audio", async t => {
   const f = fixture(t);
   for (let index = 0; index < 25; index++) await f.inbox.accept(voice(`failure-${index}`, { duration: 301, caption: "synthetic-private-caption", fileId: "synthetic-private-file" }));

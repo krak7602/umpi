@@ -20,6 +20,8 @@ async function withAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
     abort = () => reject(new VoiceNoteError("transcription_failed"));
     signal.addEventListener("abort", abort, { once: true });
   });
+  // Whichever promise loses the race may settle later; neither may become an unhandled rejection.
+  work.catch(() => {}); interrupted.catch(() => {});
   try { return await Promise.race([work, interrupted]); }
   finally { signal.removeEventListener("abort", abort); }
 }

@@ -67,3 +67,20 @@ test("new text is one bounded line that cannot add a comment, a marker, or a sec
   const windows = edited(editNoteLine("- [ ] One\r\n- [ ] Two\r\n", { line: "One", action: "replace", text: "Uno" }));
   assert.equal(windows.text, "- [ ] Uno\r\n- [ ] Two\r\n");
 });
+
+test("inline triple backticks are not a code fence, and a fence closes only with its own marker", () => {
+  const note = ["- [ ] Run ```make test``` before lunch", "- [ ] Buy oats", "````", "- [ ] Inside a long fence", "```", "- [ ] Still inside", "````", "- [ ] Water the ferns"].join("\n");
+  assert.ok(edited(editNoteLine(note, { line: "Buy oats", action: "check" })).text.includes("- [x] Buy oats"), "a line after inline code is still editable");
+  assert.equal(editNoteLine(note, { line: "Still inside", action: "check" }).status, "not_found", "a shorter marker does not close a longer fence");
+  assert.ok(edited(editNoteLine(note, { line: "Water the ferns", action: "check" })).text.endsWith("- [x] Water the ferns"));
+});
+
+test("new text cannot start a code fence", () => {
+  for (const text of ["```", "```js", "~~~ notes"]) assert.equal(editNoteLine(NOTE, { line: "Buy oats", action: "replace", text }).status, "invalid", text);
+});
+
+test("a short new text that is only part of another line is not taken as already done", () => {
+  assert.deepEqual(editNoteLine(NOTE, { line: "Pick up the parcel", action: "replace", text: "shelf" }), { status: "not_found" });
+  assert.deepEqual(editNoteLine(NOTE, { line: "Pick up the parcel", action: "replace", text: "Idea: a shelf" }), { status: "not_found" });
+  assert.deepEqual(editNoteLine("- [ ] Plant the planter box", { line: "plan", action: "remove" }), { status: "not_found" }, "words match whole words only");
+});

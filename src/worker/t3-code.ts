@@ -61,6 +61,8 @@ export type T3Action =
   | { kind: "answer"; threadId: string; requestId: string; answers: Record<string, unknown> };
 
 export const T3_MAX_MACHINES = 6;
+/** Pages one latest read may take. */
+const LATEST_PAGES = 12;
 const APPROVAL_MS = 15 * 60_000;
 const REQUEST_MS = 20_000;
 const CALLBACK_PATH = "/t3/callback";
@@ -89,6 +91,8 @@ export function machineUrl(value: unknown): string {
   const local = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (url.protocol !== "https:" && !local) throw new InputError("The MCP address must start with https://");
   if (url.username || url.password || url.hash) throw new InputError("The MCP address cannot hold a user name, password, or #fragment");
+  // Umpi's own cloud machines are registered by Umpi, never by an address someone pastes.
+  if (url.hostname.toLowerCase().replace(/\.$/, "").endsWith(CLOUD_HOST_SUFFIX)) throw new InputError("That address belongs to Umpi's own cloud machines and cannot be added here");
   if (url.pathname === "/" || url.pathname === "") url.pathname = "/mcp";
   url.pathname = url.pathname.replace(/\/+$/, "");
   if (!url.pathname.endsWith("/mcp")) throw new InputError("The MCP address ends in /mcp (T3 Code: Settings → Environments → Copy MCP URL)");
@@ -178,6 +182,25 @@ export class T3CodeStore {
     };
   }
 
+  /**
+   * The fetch for OAuth discovery and token exchange. The machine's answers name further addresses (its authorization
+   * server and endpoints), so they are untrusted: Umpi follows them only to the machine itself or to a public https
+   * host, never to its cloud machines, another tailnet machine, or a private address, and never through a redirect.
+   */
+  private authFetch(row: MachineRecord): Fetcher {
+    const machine = new URL(row.url), timed = this.timed();
+    return (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const host = url.hostname.toLowerCase().replace(/\.$/, "");
+      const internal = host.endsWith(CLOUD_HOST_SUFFIX) || host.endsWith(".ts.net") || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")
+        || /^\[|^\d+\.\d+\.\d+\.\d+$/.test(host);
+      if (url.origin !== machine.origin && (url.protocol !== "https:" || internal || url.username || url.password)) {
+        return Promise.reject(new T3Error("The machine's approval details point to an address Umpi does not contact"));
+      }
+      return timed(input, { ...init, redirect: "manual" });
+    };
+  }
+
   /** Registers (or refreshes) one of Umpi's cloud machines; its token comes from the machine itself. */
   registerCloud(id: string, label: string, token: string, days = 30): T3Machine {
     const existing = this.db.all<{ data: string }>("SELECT data FROM umpi_t3_machines WHERE id=?", id)[0];
@@ -200,7 +223,8 @@ export class T3CodeStore {
     const rows = this.rows();
     const existing = rows.find(row => row.url === url);
     if (existing) return this.connect(existing.id, origin);
-    if (rows.length >= T3_MAX_MACHINES) throw new InputError(`At most ${T3_MAX_MACHINES} machines can be added`);
+    // Umpi's own cloud machines are not counted: they are added and removed with their cloud machine.
+    if (rows.filter(row => row.kind !== "cloud").length >= T3_MAX_MACHINES) throw new InputError(`At most ${T3_MAX_MACHINES} machines can be added`);
     const label = body.label === undefined || body.label === "" ? new URL(url).host : boundedText(body.label, 60, "machine name").trim();
     const row: MachineRecord = { id: `t3-${crypto.randomUUID()}`, label, url, status: "pending", addedAt: new Date(this.now()).toISOString() };
     this.save(row);
@@ -219,7 +243,7 @@ export class T3CodeStore {
     delete draft.tokens; delete draft.verifier;
     const provider = new MachineAuth(draft);
     let result: string;
-    try { result = await auth(provider, { serverUrl: row.url, fetchFn: this.timed() }); }
+    try { result = await auth(provider, { serverUrl: row.url, fetchFn: this.authFetch(row) }); }
     catch (error) {
       row.error = `Approval could not start: ${reason(error)}`;
       if (row.status === "pending") row.status = "failed";
@@ -240,27 +264,34 @@ export class T3CodeStore {
     const found = this.db.all<{ data: string }>("SELECT data FROM umpi_t3_machines WHERE state=?", state)[0];
     if (!found) return { ok: false, label: "T3 Code", message: "This approval link is not current. Start again from Umpi." };
     const row = JSON.parse(found.data) as MachineRecord;
-    const clear = () => { delete row.state; delete row.stateAt; delete row.verifier; };
+    // Claim the approval before any network call: a repeated callback with the same state finds nothing, so it cannot
+    // overwrite the tokens the first one saves.
+    const claimed: MachineRecord = { ...row };
+    delete claimed.state; delete claimed.stateAt; delete claimed.verifier;
+    if (!this.db.all("UPDATE umpi_t3_machines SET state=NULL, data=? WHERE id=? AND state=? RETURNING id", JSON.stringify(claimed), row.id, state).length) {
+      return { ok: false, label: row.label, message: "This approval link is not current. Start again from Umpi." };
+    }
+    /** Records a failed approval on the machine as it is now, unless it is connected. */
+    const failed = (message: string) => {
+      const latest = this.row(row.id);
+      if (latest.status !== "connected") { latest.status = "failed"; latest.error = message; this.save(latest); }
+      return latest.error ?? message;
+    };
     if (!row.stateAt || this.now() - Date.parse(row.stateAt) > APPROVAL_MS) {
-      clear(); this.save(row);
       return { ok: false, label: row.label, message: "This approval took longer than 15 minutes. Start again from Umpi." };
     }
     if (error || !code) {
-      clear();
-      if (row.status !== "connected") { row.status = "failed"; row.error = error === "access_denied" ? "The approval was declined." : `The machine did not approve Umpi${error ? ` (${error.slice(0, 60)})` : ""}.`; }
-      this.save(row);
-      return { ok: false, label: row.label, message: row.error ?? "The machine did not approve Umpi." };
+      const message = failed(error === "access_denied" ? "The approval was declined." : `The machine did not approve Umpi${error ? ` (${error.slice(0, 60)})` : ""}.`);
+      return { ok: false, label: row.label, message };
     }
     const { tokens: _previous, ...draft }: MachineRecord = { ...row };
     const provider = new MachineAuth(draft);
     const issued = () => provider.tokens();
     try {
-      const result = await auth(provider, { serverUrl: row.url, authorizationCode: code, fetchFn: this.timed() });
+      const result = await auth(provider, { serverUrl: row.url, authorizationCode: code, fetchFn: this.authFetch(row) });
       if (result !== "AUTHORIZED" || !issued()?.access_token) throw new T3Error("no access was issued");
     } catch (failure) {
-      clear();
-      if (row.status !== "connected") { row.status = "failed"; row.error = `Approval could not finish: ${reason(failure)}`; }
-      this.save(row);
+      failed(`Approval could not finish: ${reason(failure)}`);
       return { ok: false, label: row.label, message: `Approval could not finish: ${reason(failure)}` };
     }
     const seconds = typeof issued()?.expires_in === "number" ? issued()!.expires_in! : 30 * 86_400;
@@ -310,11 +341,14 @@ export class T3CodeStore {
         },
       });
     } catch (error) {
-      if (error instanceof StreamableHTTPError && (error.code === 401 || error.code === 403)) {
+      // 401: the token is no longer accepted, so the machine needs approval again. 403: the token is valid but its
+      // access level does not allow this one call; the machine stays connected for everything else.
+      if (error instanceof StreamableHTTPError && error.code === 403) throw new T3Error(`${row.label}: Umpi's access level on this machine does not allow this.`);
+      if (error instanceof StreamableHTTPError && error.code === 401) {
         const latest = this.row(id);
         if (latest.tokens?.access_token === token) {
           latest.status = "expired"; delete latest.tokens;
-          latest.error = error.code === 401 ? "The machine no longer accepts Umpi's access. Approve Umpi again." : "Umpi's access level on this machine does not allow this.";
+          latest.error = "The machine no longer accepts Umpi's access. Approve Umpi again.";
           this.save(latest);
         }
         throw new T3Error(`${row.label}: ${latest.error ?? "access was refused"}`);
@@ -389,22 +423,25 @@ export class T3CodeStore {
       }
       const head = await read(undefined, 1);
       const count = Number(record(head.thread).itemCount) || 0;
-      let kept: T3Message[] = [], last = head;
-      for (const window of [400, 4_000, Number.POSITIVE_INFINITY]) {
+      let kept: T3Message[] = [], last = head, reachedEnd = false;
+      // Each window fits in the page budget (12 pages of 100 items), so a read that starts there reaches the end.
+      for (const window of [400, LATEST_PAGES * 100 - 50]) {
         const start = count > window ? count - window - 1 : undefined;
         const found: T3Message[] = [];
         let after = start;
-        for (let page = 0; page < 12; page++) {
+        reachedEnd = false;
+        for (let page = 0; page < LATEST_PAGES; page++) {
           last = await read(after, 100);
           found.push(...messages(last));
-          if (last.hasMore !== true || typeof last.nextPosition !== "number") break;
+          if (last.hasMore !== true || typeof last.nextPosition !== "number") { reachedEnd = true; break; }
           after = last.nextPosition;
         }
         kept = found.slice(-limit);
-        if (kept.length >= Math.min(6, limit) || start === undefined) break;
+        // A thread that grew past the window while it was read: say more follows instead of calling these the latest.
+        if (!reachedEnd || kept.length >= Math.min(6, limit) || start === undefined) break;
       }
       return { ...(head.thread ? { thread: thread(head.thread, new Map()) } : {}), messages: kept,
-        ...(typeof last.nextPosition === "number" ? { nextPosition: last.nextPosition } : {}), hasMore: false };
+        ...(typeof last.nextPosition === "number" ? { nextPosition: last.nextPosition } : {}), hasMore: !reachedEnd };
     });
   }
 

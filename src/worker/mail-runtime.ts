@@ -3,6 +3,7 @@ import { MAIL_PRIMARY_ACCOUNT, MailStore } from "./mail-store.js";
 import type { MailScreen } from "./mail-screen.js";
 import type { MailFact } from "./mail-facts.js";
 import { REPLY_SETTLED, type ReplyCheck } from "./mail-replies.js";
+import { StateError } from "./store.js";
 
 export interface MailAccountCredentials { id: string; credentials: string }
 export const MAIL_ACCOUNT_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
@@ -49,9 +50,11 @@ export class MailRuntime {
     // Without any grant, the primary row still surfaces "authorization not configured" instead of silence.
     return this.accounts.length ? this.accounts.map(account => account.id) : [MAIL_PRIMARY_ACCOUNT];
   }
-  private waitingScreen(): boolean { return this.screen !== undefined && this.store.settings().enabled && this.store.unscreened(1).length > 0; }
+  /** Mail work runs only while both mail follow-through and proactive delivery are on, like the sync itself. */
+  private active(): boolean { return this.store.settings().enabled && this.store.proactive.settings().enabled; }
+  private waitingScreen(): boolean { return this.screen !== undefined && this.active() && this.store.unscreened(1).length > 0; }
   /** Work that does not wait for the next sync: screening, and owner replies still to check. */
-  private waitingWork(): boolean { return this.waitingScreen() || (this.store.settings().enabled && this.store.replyChecks(1).length > 0); }
+  private waitingWork(): boolean { return this.waitingScreen() || (this.active() && this.store.replyChecks(1).length > 0); }
   nextDue(now = Date.now()): number | undefined {
     const due = this.store.nextDue(this.ids(), now);
     return this.waitingWork() ? Math.min(due ?? Infinity, now + MAIL_SCREEN_RESUME_MS) : due;
@@ -72,7 +75,14 @@ export class MailRuntime {
         continue;
       }
       const result = await readGmailChanges(account.credentials, request, now);
-      this.store.applySync(accountId, request.settingsVersion, result, Date.now());
+      try { this.store.applySync(accountId, request.settingsVersion, result, Date.now()); }
+      catch (error) {
+        // Mail settings changed or were paused while Gmail was read. The result belongs to the old settings, so it is
+        // dropped; the next drive syncs under the new ones.
+        const settings = this.store.settings();
+        if (error instanceof StateError && error.status === 409 && (settings.version !== request.settingsVersion || !settings.enabled)) continue;
+        throw error;
+      }
     }
     await this.checkReplies();
     await this.screenPending();
@@ -97,7 +107,7 @@ export class MailRuntime {
   /** Screens new threads before any review sees them. A failed call passes the thread to the review. */
   private async screenPending(): Promise<void> {
     const screen = this.screen;
-    if (!screen || !this.store.settings().enabled) return;
+    if (!screen || !this.active()) return;
     let screened = 0;
     while (screened < MAIL_SCREEN_PER_DRIVE) {
       const batch = this.store.unscreened(MAIL_SCREEN_PARALLEL);

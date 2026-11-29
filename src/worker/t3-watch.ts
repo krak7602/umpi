@@ -48,6 +48,8 @@ export interface T3HeldAction {
   attempts: number;
   nextAt: string;
   outcome?: string;
+  /** The thread the action reached; for a start, the thread the machine created when it was sent. */
+  threadId?: string;
 }
 export interface T3WatchOptions {
   /** The owner's quiet hours: notices still arrive, without a sound. */
@@ -144,12 +146,26 @@ export class T3Watcher {
       return { held: this.hold(machineId, action, requestId, source, threadTitle) };
     }
   }
+  /** The thread an action reached: its own, or for a start, the one the machine created. */
+  private static threadOf(action: T3Action, result: unknown): string | undefined {
+    if (action.kind !== "start") return action.threadId;
+    const threadId = result && typeof result === "object" ? (result as { threadId?: unknown }).threadId : undefined;
+    return typeof threadId === "string" && threadId ? threadId : undefined;
+  }
   private followed(machineId: string, action: T3Action, result: unknown, source: T3WatchSource, threadTitle?: string): void {
     if (action.kind === "stop") { this.unwatch(machineId, action.threadId); return; }
-    const threadId = action.kind === "start" ? record(result).threadId : action.threadId;
-    if (typeof threadId === "string" && threadId) this.arm(machineId, threadId, source, action.kind === "start" ? action.title : threadTitle);
+    const threadId = T3Watcher.threadOf(action, result);
+    if (threadId) this.arm(machineId, threadId, source, action.kind === "start" ? action.title : threadTitle);
+  }
+  /** Whether a watch read before an await is still the stored one: not stopped, and not armed again meanwhile. */
+  private current(watch: T3WatchRecord): boolean {
+    const latest = this.watch(watch.id);
+    return latest?.status === "watching" && latest.armedAt === watch.armedAt;
   }
   private hold(machineId: string, action: T3Action, requestId: string, source: T3HeldAction["source"], threadTitle?: string): T3HeldAction {
+    // A repeated call with the same request ID (a replayed tool call) finds the action it already holds.
+    const already = this.db.all<{ data: string }>("SELECT data FROM umpi_t3_held WHERE open=1 AND json_extract(data,'$.requestId')=? LIMIT 1", requestId)[0];
+    if (already) return JSON.parse(already.data) as T3HeldAction;
     const now = this.now(), machineLabel = this.label(machineId);
     const held: T3HeldAction = { id: `t3h-${crypto.randomUUID()}`, machineId, machineLabel, action, requestId, source, summary: describe(action, machineLabel, threadTitle),
       ...(threadTitle ? { threadTitle } : {}), status: "held", createdAt: this.iso(now), attempts: 0, nextAt: this.iso(now + HOLD_RETRY_MINUTES[0]! * MINUTE) };
@@ -176,7 +192,7 @@ export class T3Watcher {
     if (!held) return undefined;
     const row = this.db.all<{ data: string }>("SELECT data FROM umpi_t3_held WHERE id=?", held)[0];
     const action = row ? (JSON.parse(row.data) as T3HeldAction) : undefined;
-    const threadId = action && "threadId" in action.action ? action.action.threadId : undefined;
+    const threadId = action ? action.threadId ?? ("threadId" in action.action ? action.action.threadId : undefined) : undefined;
     return action && threadId ? this.find(action.machineId, threadId) : undefined;
   }
   /** Notices of the last day, newest first, so the conversation knows what the owner was told. */
@@ -223,9 +239,11 @@ export class T3Watcher {
     const now = this.now(), since = new Date(held.createdAt);
     try {
       const result = await this.t3.act(held.machineId, held.action, held.requestId);
-      this.writeHeld({ ...held, status: "sent", attempts: held.attempts + 1, nextAt: this.iso(now), outcome: JSON.stringify(result ?? {}).slice(0, 500) });
+      const threadId = T3Watcher.threadOf(held.action, result);
+      this.writeHeld({ ...held, status: "sent", attempts: held.attempts + 1, nextAt: this.iso(now), outcome: JSON.stringify(result ?? {}).slice(0, 500), ...(threadId ? { threadId } : {}) });
       this.followed(held.machineId, held.action, result, "held", held.threadTitle);
-      const watch = "threadId" in held.action ? this.find(held.machineId, held.action.threadId) : undefined;
+      // A held start reports on the thread it created, so a reply to the notice reaches that thread.
+      const watch = threadId && held.action.kind !== "stop" ? this.find(held.machineId, threadId) : undefined;
       const text = `${held.machineLabel} is back, so Umpi sent what it held since ${this.time(since)}:\n\n${held.summary}`;
       if (watch) this.write(this.announce(watch, "delivered", text));
       else this.notify(`t3-held:${held.id}:sent`, text);
@@ -266,6 +284,7 @@ export class T3Watcher {
     try { states = await this.t3.states(machineId, open.map(watch => watch.threadId)); }
     catch (error) {
       for (const watch of open) {
+        if (!this.current(watch)) continue;
         const unreachableSince = watch.unreachableSince ?? this.iso(now);
         if (now < Date.parse(watch.expiresAt)) { this.write({ ...watch, unreachableSince, lastCheckedAt: this.iso(now), nextCheckAt: this.iso(now + 10 * MINUTE) }); continue; }
         const why = error instanceof T3Unreachable ? `${watch.machineLabel} has not answered since ${this.time(new Date(unreachableSince))}` : error instanceof Error ? error.message.slice(0, 200) : "it could not be read";
@@ -273,19 +292,27 @@ export class T3Watcher {
       }
       return;
     }
+    // The read took time: a watch stopped or armed again meanwhile keeps what arm() or unwatch() wrote.
     for (const watch of open) {
+      if (!this.current(watch)) continue;
       const state = states.get(watch.threadId);
       if (!state) { this.write({ ...watch, status: "ended", endedAt: this.iso(now) }); continue; }
-      this.write(await this.observe({ ...watch, title: state.title || watch.title, lastStatus: state.status, lastCheckedAt: this.iso(now) }, state, now));
+      const next = await this.observe({ ...watch, title: state.title || watch.title, lastStatus: state.status, lastCheckedAt: this.iso(now) }, state, now);
+      if (next) this.write(next);
     }
   }
 
-  private async observe(watch: T3WatchRecord, state: T3ThreadState, now: number): Promise<T3WatchRecord> {
+  /** The watch after this state, or undefined when it was stopped or armed again while the notice text was read. */
+  private async observe(watch: T3WatchRecord, state: T3ThreadState, now: number): Promise<T3WatchRecord | undefined> {
     delete watch.unreachableSince;
     const runKey = state.run?.id ?? state.updatedAt ?? "-";
     const waiting = state.status === "waiting" || state.pendingRequests > 0;
     if (waiting) {
-      if (watch.notifiedWaiting !== runKey) watch = { ...this.announce(watch, "waiting", await this.waitingText(watch)), notifiedWaiting: runKey };
+      if (watch.notifiedWaiting !== runKey) {
+        const text = await this.waitingText(watch);
+        if (!this.current(watch)) return undefined;
+        watch = { ...this.announce(watch, "waiting", text), notifiedWaiting: runKey };
+      }
     } else delete watch.notifiedWaiting;
     const endedAt = state.run?.completedAt ?? state.updatedAt;
     const runEnded = !waiting && !ACTIVE.has(state.status) && (ENDED.has(state.status) || (state.run !== undefined && ENDED.has(state.run.status)));
@@ -293,7 +320,9 @@ export class T3Watcher {
     if (runEnded && endedAt && Date.parse(endedAt) >= Date.parse(watch.armedAt) - 5_000 && watch.notifiedRun !== runKey) {
       const status = ENDED.has(state.status) ? state.status : state.run!.status;
       const kind = status === "completed" ? "finished" : status === "failed" ? "failed" : "stopped";
-      return { ...this.announce(watch, kind, await this.endedText(watch, state, kind)), notifiedRun: runKey, status: "done", endedAt: this.iso(now), nextCheckAt: this.iso(now) };
+      const text = await this.endedText(watch, state, kind);
+      if (!this.current(watch)) return undefined;
+      return { ...this.announce(watch, kind, text), notifiedRun: runKey, status: "done", endedAt: this.iso(now), nextCheckAt: this.iso(now) };
     }
     if (now >= Date.parse(watch.expiresAt)) {
       const still = waiting ? "still waiting on you" : ACTIVE.has(state.status) ? "still working" : `${state.status}`;

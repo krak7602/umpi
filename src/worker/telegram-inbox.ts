@@ -9,8 +9,18 @@ import {
 export const ALBUM_WAIT_MS = 2_000;
 export const IMAGE_WITHOUT_CAPTION = "[Image without a caption]";
 export const FILE_WITHOUT_CAPTION = "[File without a caption]";
-/** Text keeps retrying admission. An image stops after this many tries so it cannot hold up later messages. */
+/** An image stops after this many admission tries so it cannot hold up later messages. */
 const MAX_IMAGE_DELIVERY_ATTEMPTS = 3;
+/**
+ * Text, voice, and file messages retry admission for a few minutes (backoff up to 30 s), then stop and tell the owner,
+ * so one message that can never be admitted does not hold up every later one.
+ */
+const MAX_DELIVERY_ATTEMPTS = 12;
+type InboxFailureCode = VoiceNoteFailureCode | "queue_full" | "not_delivered";
+/** Admission refused the message itself: retrying the same input cannot succeed. */
+function permanent(error: unknown): boolean {
+  return error instanceof InputError || (error instanceof StateError && [400, 403, 404, 413, 422].includes(error.status));
+}
 /** How long each phase may take. A claim's deadline is set from the same number, so `nextDue` is never before the phase ends. */
 const DOWNLOAD_MS = 60_000, FILE_READ_MS = 90_000, DELIVER_MS = 30_000;
 import { StateError, type Database } from "./store.js";
@@ -44,7 +54,7 @@ interface InboxEntry {
   dispatchedAt?: string;
   deadline?: number;
   deliveryAttempts: number;
-  errorCode?: VoiceNoteFailureCode | "queue_full";
+  errorCode?: InboxFailureCode;
   issue?: string;
   /** Later images of the same album, delivered with this entry. */
   album?: TelegramImageMessage[];
@@ -53,7 +63,8 @@ interface InboxEntry {
 }
 const pendingStates = "('queued','downloading','transcribing','ready','delivering')";
 const terminal = ["delivered", "failed", "merged"];
-const failures: Record<VoiceNoteFailureCode | "queue_full", string> = {
+const failures: Record<InboxFailureCode, string> = {
+  not_delivered: "This message could not be passed to the assistant, so nothing was done with it. Please send it again.",
   too_long: "This voice note is longer than five minutes. Please send a shorter voice note or text.",
   too_large: "This voice note exceeds the 8 MiB audio limit. Please send a smaller voice note or text.",
   download_failed: "The voice-note audio could not be downloaded. No message was sent to the assistant. Please send text or a new voice note.",
@@ -147,7 +158,7 @@ export class TelegramInbox {
     const row = this.options.db.all<{ data: string }>(`SELECT data FROM umpi_telegram_inbox WHERE status IN ${pendingStates} ORDER BY rowid LIMIT 1`)[0];
     return row ? JSON.parse(row.data) as InboxEntry : undefined;
   }
-  private fail(entry: InboxEntry, code: VoiceNoteFailureCode | "queue_full"): void {
+  private fail(entry: InboxEntry, code: InboxFailureCode): void {
     const issue = code === "unreadable" && entry.input.kind === "unreadable"
       ? `I can't read ${entry.input.attachment} yet, so I did not act on this. Send a screenshot, or describe it in text.` : failures[code];
     this.options.db.transaction(() => {
@@ -266,7 +277,10 @@ export class TelegramInbox {
     let reject!: () => void;
     const interrupted = new Promise<never>((_, fail) => { reject = () => fail(new Error("Inbox phase deadline")); });
     const timer = setTimeout(() => { controller.abort(); reject(); }, milliseconds);
-    try { return await Promise.race([Promise.resolve().then(() => run(controller.signal)), interrupted]); }
+    const work = Promise.resolve().then(() => run(controller.signal));
+    // The promise that loses the race may still settle later; its rejection is already handled by the race.
+    work.catch(() => {}); interrupted.catch(() => {});
+    try { return await Promise.race([work, interrupted]); }
     finally { clearTimeout(timer); }
   }
   /** Downloads an album's images in order within the combined limit; the ones that do not fit are counted, not sent. */
@@ -381,9 +395,10 @@ export class TelegramInbox {
       const current = this.current(delivering, "delivering");
       // The document text now lives in the conversation; the inbox keeps only the record.
       if (current) this.write({ ...current, status: "delivered", operationId, updatedAt: new Date().toISOString(), issue: undefined, document: undefined });
-    } catch {
+    } catch (error) {
       const current = this.current(delivering, "delivering");
-      if (current?.input.kind === "image" && current.deliveryAttempts >= MAX_IMAGE_DELIVERY_ATTEMPTS) { this.fail(current, "image_not_delivered"); return; }
+      if (current?.input.kind === "image" && (current.deliveryAttempts >= MAX_IMAGE_DELIVERY_ATTEMPTS || permanent(error))) { this.fail(current, "image_not_delivered"); return; }
+      if (current && (current.deliveryAttempts >= MAX_DELIVERY_ATTEMPTS || permanent(error))) { this.fail({ ...current, document: undefined, transcript: undefined }, "not_delivered"); return; }
       if (current) this.write({ ...current, status: current.input.kind === "image" ? "queued" : "ready", updatedAt: new Date().toISOString(),
         due: Date.now() + Math.min(30_000, 1_000 * 2 ** Math.min(current.deliveryAttempts - 1, 5)),
         issue: "Assistant admission was not confirmed; the obtained input is retained and recovery reuses the original message identity." });

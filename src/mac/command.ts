@@ -11,10 +11,19 @@ export interface RunningCommand {
   cancel(): void;
 }
 
+/**
+ * Credentials the Mac executor's own environment holds never reach an approved command, and neither do interpreter
+ * preload hooks. The same rule as `codingCommandEnvironment` in `src/coding/shell.ts`, plus Apple push signing values;
+ * keep the two in step.
+ */
+const SECRET_PREFIX = /^(UMPI_|TELEGRAM_|APNS_|OPENAI_|ANTHROPIC_|CLAUDE_|GEMINI_|GOOGLE_|PI_|OMP_|ASIDE_|CLERK_|AWS_|AZURE_|CLOUDFLARE_|CF_|GITHUB_|GH_|HF_|HUGGING_FACE_|COHERE_|MISTRAL_|GROQ_|XAI_|DEEPSEEK_|OPENROUTER_|TOGETHER_|FIREWORKS_|CEREBRAS_|VENICE_|ZAI_|MINIMAX_|MOONSHOT_|QWEN_|DASHSCOPE_|SILICONFLOW_|NVIDIA_|VERCEL_|MODEL_)/i;
+const SECRET_NAME = /(?:TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY|PRIVATE_?KEY)/i;
+const PRELOAD = /^(NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|LD_.*|DYLD_.*|PYTHONPATH|PYTHONHOME|RUBYOPT|RUBYLIB|PERL5OPT|PERL5LIB|ZDOTDIR)$/i;
+
 export function commandEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
-    if (!/^(UMPI_|TELEGRAM_)/i.test(key)) clean[key] = value;
+    if (!SECRET_PREFIX.test(key) && !SECRET_NAME.test(key) && !PRELOAD.test(key)) clean[key] = value;
   }
   return clean;
 }

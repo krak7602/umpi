@@ -73,9 +73,17 @@ const oneLine = (text: string, limit: number, what: string) => {
 };
 const amount = (value: number) => Number.isInteger(value) ? value.toLocaleString("en") : String(value);
 
-/** The page text a check works on, and the text near the first phrase (or the first excerpt) as evidence. */
+/**
+ * The page text a check works on: each page's excerpts and then its full content, so a fact outside the excerpts is
+ * still seen. Each page gets an equal share of the budget.
+ */
 function pageText(read: FreshRead): string {
-  return read.pages.map(page => `# ${page.title ?? page.url}\n${page.excerpts.join("\n") || page.content.slice(0, STATE_CHARS)}`).join("\n\n").slice(0, STATE_CHARS);
+  const share = Math.floor(STATE_CHARS / Math.max(1, read.pages.length));
+  return read.pages.map(page => {
+    const excerpts = page.excerpts.join("\n");
+    const content = page.content && !excerpts.includes(page.content) ? page.content : "";
+    return `# ${page.title ?? page.url}\n${[excerpts, content].filter(Boolean).join("\n\n")}`.slice(0, share);
+  }).join("\n\n").slice(0, STATE_CHARS);
 }
 function evidence(read: FreshRead, phrases: readonly string[]): string | undefined {
   const texts = read.pages.flatMap(page => [...page.excerpts, page.content]).filter(Boolean);
@@ -140,8 +148,8 @@ export class WebWatcher {
         why: met >= MET_PROBABILITY ? "The page text shows the condition is true" : "The page text does not show the condition yet" };
     } catch (error) {
       if (!(error instanceof DecisionUnavailable)) return { ...base, ...shown, outcome: "unknown", why: "The check could not be judged" };
-      // The stated fallback: phrases the page did not have before are the best signal left.
-      if (watch.requires.length && !watch.number) return { ...base, ...shown, outcome: "met", why: `The page now mentions ${watch.requires.map(phrase => `"${phrase}"`).join(" and ")}. No model judged this check, so read the page yourself` };
+      // Without a judgment the watch never ends as met: it stays active and the next check tries again.
+      if (watch.requires.length && !watch.number) return { ...base, ...shown, outcome: "unknown", why: `The page now mentions ${watch.requires.map(phrase => `"${phrase}"`).join(" and ")}, but no model could judge the condition; the watch keeps checking` };
       return { ...base, ...shown, outcome: "unknown", why: "The decision models were not available" };
     }
   }

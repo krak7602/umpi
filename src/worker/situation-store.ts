@@ -11,6 +11,8 @@ const DAY = 86_400_000;
 const MAX_FACTS = 2_000;
 const MAX_HORIZON_DAYS = 180;
 const SPEND_WINDOW_DAYS = 45;
+/** A dismissed fact stays as a tombstone this long, so a later backfill of the same mail cannot bring it back. */
+const TOMBSTONE_DAYS = 30;
 
 export interface SituationSource { account: string; threadId: string; webUrl: string; at: string }
 export interface SituationFact {
@@ -203,9 +205,11 @@ export class SituationStore {
         counterparty: incoming.counterparty ?? previous.counterparty, amount: incoming.amount ?? previous.amount,
         happenedAt: incoming.happenedAt ?? previous.happenedAt, dueAt: incoming.dueAt ?? previous.dueAt, detail: incoming.detail ?? previous.detail };
     }
+    // The model's hint may shorten relevance, never extend it past the code-owned policy or the horizon.
     const fallback = defaultRelevance(next);
+    const ceiling = Math.min(Math.max(fallback, now + DAY), now + MAX_HORIZON_DAYS * DAY);
     const requested = hint ? Date.parse(hint) : fallback;
-    next.relevantUntil = iso(Math.min(Math.max(requested, now + DAY), now + MAX_HORIZON_DAYS * DAY, Math.max(fallback, requested)));
+    next.relevantUntil = iso(Math.min(Math.max(requested, now + DAY), ceiling));
     if (previous?.owner?.dismissed && Date.parse(observedAt) <= Date.parse(previous.owner.at)) next.relevantUntil = previous.relevantUntil;
     return this.write(next);
   }
@@ -231,9 +235,11 @@ export class SituationStore {
     });
   }
 
+  /** Expired facts are deleted. A dismissed fact is kept as a tombstone for TOMBSTONE_DAYS after it expires. */
   purge(now = Date.now()): number {
-    const expired = this.db.all<{ count: number }>("SELECT count(*) AS count FROM umpi_situation_facts WHERE relevant_until < ?", now)[0]?.count ?? 0;
-    if (expired) this.db.all("DELETE FROM umpi_situation_facts WHERE relevant_until < ?", now);
+    const where = "relevant_until < ? AND (coalesce(json_extract(data,'$.owner.dismissed'),0)<>1 OR relevant_until < ?)";
+    const expired = this.db.all<{ count: number }>(`SELECT count(*) AS count FROM umpi_situation_facts WHERE ${where}`, now, now - TOMBSTONE_DAYS * DAY)[0]?.count ?? 0;
+    if (expired) this.db.all(`DELETE FROM umpi_situation_facts WHERE ${where}`, now, now - TOMBSTONE_DAYS * DAY);
     const overflow = (this.db.all<{ count: number }>("SELECT count(*) AS count FROM umpi_situation_facts")[0]?.count ?? 0) - MAX_FACTS;
     if (overflow > 0) this.db.all("DELETE FROM umpi_situation_facts WHERE id IN (SELECT id FROM umpi_situation_facts ORDER BY relevant_until LIMIT ?)", overflow);
     return expired + Math.max(0, overflow);
@@ -285,7 +291,10 @@ export class SituationStore {
       const due = fact.dueAt ? Date.parse(fact.dueAt) : Infinity;
       return TERMINAL.has(fact.state) ? 2 : due !== Infinity && due >= now - DAY ? 0 : 1;
     };
-    candidates.sort((a, b) => urgency(a) - urgency(b) || (a.dueAt && b.dueAt ? a.dueAt.localeCompare(b.dueAt) : 0) || b.observedAt.localeCompare(a.observedAt));
+    // A total order: urgency, then the soonest due date (none last), then the newest evidence, then the ID.
+    const dueOf = (fact: SituationFact) => fact.dueAt ? Date.parse(fact.dueAt) : Infinity;
+    candidates.sort((a, b) => urgency(a) - urgency(b) || (dueOf(a) === dueOf(b) ? 0 : dueOf(a) < dueOf(b) ? -1 : 1)
+      || Date.parse(b.observedAt) - Date.parse(a.observedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const facts: object[] = []; let bytes = 0;
     const budget = Math.min(options.budgetBytes ?? SITUATION_READ_BUDGET_BYTES - 6_000, SITUATION_READ_BUDGET_BYTES - 6_000);
     for (const fact of candidates) {
@@ -299,7 +308,8 @@ export class SituationStore {
   /** Raw active facts for code-owned checks such as due-soon nudges. */
   active(kinds: readonly SituationKind[], now = Date.now()): SituationFact[] {
     if (!kinds.length) return [];
-    return this.rows(`SELECT data FROM umpi_situation_facts WHERE relevant_until >= ? AND kind IN (${kinds.map(() => "?").join(",")}) ORDER BY observed DESC LIMIT 500`, now, ...kinds);
+    return this.rows(`SELECT data FROM umpi_situation_facts WHERE relevant_until >= ? AND kind IN (${kinds.map(() => "?").join(",")}) ORDER BY observed DESC LIMIT 500`, now, ...kinds)
+      .filter(fact => !fact.owner?.dismissed);
   }
 
   /** Facts with a state transition inside [start, end), for the daily close-out. */
@@ -312,7 +322,7 @@ export class SituationStore {
         if (at >= start && at < end) result.push({ fact, state: entry.state, at: entry.at });
       }
     }
-    return result.sort((a, b) => a.at.localeCompare(b.at));
+    return result.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   }
 
   /** Facts updated since an instant, for "what changed" summaries. */
@@ -321,7 +331,7 @@ export class SituationStore {
   }
 
   status(now = Date.now()): object {
-    const counts = this.db.all<{ kind: string; count: number }>("SELECT kind,count(*) AS count FROM umpi_situation_facts WHERE relevant_until >= ? GROUP BY kind", now);
+    const counts = this.db.all<{ kind: string; count: number }>("SELECT kind,count(*) AS count FROM umpi_situation_facts WHERE relevant_until >= ? AND coalesce(json_extract(data,'$.owner.dismissed'),0)<>1 GROUP BY kind", now);
     return { active: Object.fromEntries(counts.map(row => [row.kind, row.count])) };
   }
 }

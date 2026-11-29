@@ -178,6 +178,8 @@ export class MacExecutor {
   private wake: { readonly connected: boolean } | undefined;
   private exportLane: BrowserExportLane | undefined;
   private knockLane: KnockLane | undefined;
+  /** A knock poll is wanted: at start, after a coordinator wake, and after the lane was busy (its answers may be unsent). */
+  private knockWanted = true;
   private pollRequested = false;
   private resume: (() => void) | undefined;
 
@@ -196,7 +198,7 @@ export class MacExecutor {
   /** Shows due reminders as knocks on this Mac. */
   useKnocks(lane: KnockLane): void { this.knockLane = lane; }
   /** Polls at once, for a coordinator wake. */
-  requestPoll(): void { this.pollRequested = true; this.exportLane?.wake(); this.knockLane?.wake(); this.resume?.(); }
+  requestPoll(): void { this.pollRequested = true; this.knockWanted = true; this.exportLane?.wake(); this.knockLane?.wake(); this.resume?.(); }
 
   /** Work in progress keeps the fast interval: commands, runs, and their unsent results. */
   get busy(): boolean {
@@ -321,12 +323,19 @@ export class MacExecutor {
 
   private async pollKnockLane(signal?: AbortSignal): Promise<void> {
     if (this.stopping || !this.knockLane) return;
+    // While the wake channel is up, the coordinator wakes the Mac when a knock is due (it is part of the executor's
+    // demand), so an idle lane is not polled on every tick. Without the channel, the lane's own timer still polls.
+    if (this.wake?.connected && !this.knockWanted && !this.knockLane.busy) return;
+    this.knockWanted = false;
     try {
       // Prompts run under the executor's own shutdown signal, so a poll's signal cannot cut one short.
       await this.knockLane.tick({ poll: s => this.client.pollKnocks(s ?? signal), report: (report, s) => this.client.reportKnock(report, s ?? signal) }, this.shutdown.signal);
     } catch (error) {
+      this.knockWanted = true;
       if (error instanceof CoordinatorUnavailable) throw error;
     }
+    // A knock shown now may leave an answer to send; the next tick sends it.
+    if (this.knockLane.busy) this.knockWanted = true;
   }
 
   private async pollBrowserLane(signal?: AbortSignal): Promise<void> {

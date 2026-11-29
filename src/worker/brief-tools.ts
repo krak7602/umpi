@@ -55,8 +55,13 @@ export async function briefInputs(sources: BriefSources, sessionId: string, now 
   const calendar = await readCalendarRange(sources.calendarCredentials(), day, 2, sources.brief.timezone);
   sources.brief.forSession(sessionId);
   const plan = sources.planning.read(day) as { plan: { status: string; entries: { section: string; line: string }[] } | null; brief: { text: string } | null };
+  // The soonest ten, not the first ten in storage order.
   const reminders = sources.mail.proactive.owner.reminders()
-    .filter(item => item.status === "scheduled" && Date.parse(item.dueAt) <= now + 36 * 3_600_000).slice(0, 10).map(({ text, dueAt }) => ({ text, dueAt }));
+    .filter(item => item.status === "scheduled" && Date.parse(item.dueAt) <= now + 36 * 3_600_000)
+    .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt)).slice(0, 10).map(({ text, dueAt }) => ({ text, dueAt }));
+  const situation = sources.situation.read({ budgetBytes: 20_000 }, now) as { facts: { id: string }[] };
+  // Only facts the brief can see: dismissed facts and individual spends are not in the situation list.
+  const visible = new Set(situation.facts.map(fact => fact.id));
   return {
     guide: BRIEF_GUIDE, now: new Date(now).toISOString(), day, timezone: sources.brief.timezone, manual: record.manual, lastBriefAt: previous?.committedAt ?? null,
     calendar,
@@ -64,8 +69,8 @@ export async function briefInputs(sources: BriefSources, sessionId: string, now 
     ownerIntentForToday: plan.brief?.text.slice(0, 1_500) ?? null,
     reminders,
     mailNeedingOwner: sources.mail.attention(20).map(({ subject, sender, receivedAt, suggestedAction, status, draft }) => ({ subject, sender, receivedAt, suggestedAction, status, draftReady: !!draft })),
-    changedSinceLastBrief: sources.situation.changedIds(since, 100),
-    situation: sources.situation.read({ budgetBytes: 20_000 }, now),
+    changedSinceLastBrief: sources.situation.changedIds(since, 100).filter(id => visible.has(id)),
+    situation,
     yesterdayActivity: sources.activity ? activityDay(sources.activity, shiftPlanningDay(day, -1), sources.brief.timezone, false, 6_000) : null,
     overnight: sources.dream?.overnightFor(now) ?? null,
   };

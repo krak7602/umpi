@@ -30,6 +30,8 @@ const MAIL_RECENT_REPLIES = 10;
 const MAIL_CONTINUATION_RETRY_MS = 60_000;
 // About 1,000 Gmail quota units per page. Spacing pages keeps the per-user moving average far below 250 units/second.
 const MAIL_CONTINUATION_PAGE_DELAY_MS = 20_000;
+/** A continuation that has not advanced for this long no longer counts as a scan in progress. */
+const MAIL_SCAN_STALE_MS = 30 * 60_000;
 
 export interface MailSettings { version: number; enabled: boolean; lookbackDays: number; pollMinutes: number }
 export interface MailThread {
@@ -84,6 +86,8 @@ export interface MailAccountSync {
   lastSyncAt: string | null;
   lastStatus: GmailSyncResult["status"] | null;
   issue: string | null;
+  /** When the scan last moved forward (a partial or complete pass). Failures do not change it. */
+  progressAt?: string;
 }
 export interface MailMeta { scanVersion: 3; settings: MailSettings }
 type LegacyMeta = { scanVersion?: number; settings: MailSettings; truncated?: boolean } & Partial<Omit<MailAccountSync, "id">>;
@@ -258,7 +262,17 @@ export class MailStore {
     if (previous.status === wanted) return;
     this.proactive.updateCommitment(previous.id, { ...commitmentEdit(previous), status: wanted, nextReviewAt: null, blocker: null }, now);
   }
-  private scanning(): boolean { return this.accounts().some(account => account.continuation !== null); }
+  /**
+   * A mailbox that is still paging through a bounded scan holds the review back so it sees the whole batch. A scan
+   * that has not moved forward recently (it keeps failing, or its mailbox is no longer configured) does not: one stuck
+   * account never starves the others' reviews.
+   */
+  private scanning(now = Date.now()): boolean {
+    return this.accounts().some(account => {
+      const moved = account.progressAt ?? account.lastSyncAt;
+      return account.continuation !== null && moved !== null && Date.parse(moved) >= now - MAIL_SCAN_STALE_MS;
+    });
+  }
   configure(value: unknown, sessionId: string, now = Date.now()): MailSettings {
     finiteNow(now); const body = record(value); keys(body, ["expectedVersion", "enabled", "lookbackDays", "pollMinutes", "bootstrapAfter"]);
     if (typeof body.enabled !== "boolean") throw new InputError("Mail settings require enabled");
@@ -282,7 +296,7 @@ export class MailStore {
       this.ensureCommitment(sessionId, settings.enabled, now);
       if (starting) this.resetReview(now);
       this.writeMeta({ ...meta, settings });
-      if (settings.enabled && !starting && !this.scanning() && this.hasWork()) this.triggerReview(now);
+      if (settings.enabled && !starting && !this.scanning(now) && this.hasWork()) this.triggerReview(now);
       return settings;
     });
   }
@@ -295,7 +309,7 @@ export class MailStore {
       for (const account of this.accounts()) {
         this.writeAccount({ ...account, ...(rebootstrap ? { historyId: null, continuation: null, bootstrapped: false, bootstrapAfter: iso(now - settings.lookbackDays * 86_400_000) } : {}), nextSyncAt: now, issue: null });
       }
-      if (!this.scanning() && this.hasWork()) this.triggerReview(now);
+      if (!this.scanning(now) && this.hasWork()) this.triggerReview(now);
     });
   }
   /** Due configured mailboxes, primary first. */
@@ -385,9 +399,9 @@ export class MailStore {
       const complete = result.status === "complete";
       this.writeAccount({ ...account, historyId: complete ? result.historyId : account.historyId, continuation: result.continuation,
         bootstrapped: complete ? true : account.bootstrapped, nextSyncAt: complete ? now + settings.pollMinutes * 60_000 : now + MAIL_CONTINUATION_PAGE_DELAY_MS,
-        lastSyncAt: result.checkedAt, lastStatus: result.status, issue: result.issues[0] ?? null });
+        lastSyncAt: result.checkedAt, progressAt: result.checkedAt, lastStatus: result.status, issue: result.issues[0] ?? null });
       const pending = this.workCount();
-      if (complete && pending) this.triggerReview(now);
+      if (complete && pending && !this.scanning(now)) this.triggerReview(now);
       return { changed, pending };
     });
   }
@@ -507,7 +521,7 @@ export class MailStore {
   /** After a screening pass, start one review for whatever passed. */
   screened(now = Date.now()): void {
     finiteNow(now);
-    this.db.transaction(() => { if (this.settings().enabled && !this.scanning() && this.hasWork()) this.triggerReview(now); });
+    this.db.transaction(() => { if (this.settings().enabled && !this.scanning(now) && this.hasWork()) this.triggerReview(now); });
   }
   private reviewView(thread: MailThread, mode: ReviewMode): object {
     const { id, version, account, subject, sender, receivedAt, category, unread, important, awaitingReply } = thread;

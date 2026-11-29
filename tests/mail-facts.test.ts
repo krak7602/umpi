@@ -85,6 +85,22 @@ test("a confident fact is recorded without a review, joins an existing fact by r
   assert.equal(usage.mail!.calls, 4); assert.equal(usage["mail-facts"]!.calls, 7, "kind and state for every fact candidate, fields only when the kind is clear");
 });
 
+test("an amount keeps only a confident, stated currency; none is assumed", async t => {
+  const f = fixture(t, {
+    "Bill one": { screen: [0.05, 0.9], kind: ["bill", 0.92], state: ["due", 0.85],
+      fields: { reference: ["INV-101", 0.99], counterparty: ["Example Water", 0.9], amount: [120, 0.95], currency: [null, 1], happened: [null, 1], due: [null, 1] } },
+    "Bill two": { screen: [0.05, 0.9], kind: ["bill", 0.92], state: ["due", 0.85],
+      fields: { reference: ["INV-202", 0.99], counterparty: ["Example Power", 0.9], amount: [80, 0.95], currency: ["EUR", 0.3], happened: [null, 1], due: [null, 1] } },
+    "Bill three": { screen: [0.05, 0.9], kind: ["bill", 0.92], state: ["due", 0.85],
+      fields: { reference: ["INV-303", 0.99], counterparty: ["Example Gas", 0.9], amount: [64, 0.95], currency: ["€", 0.9], happened: [null, 1], due: [null, 1] } },
+  });
+  f.mail.applySync("primary", f.mail.settings().version, sync([thread("b1", "Bill one", "Water <bills@water.example>", "Amount due 120."),
+    thread("b2", "Bill two", "Power <bills@power.example>", "Amount due 80."), thread("b3", "Bill three", "Gas <bills@gas.example>", "Amount due 64 €.")]), NOW);
+  await f.runtime.drive(NOW);
+  const amounts = Object.fromEntries(f.situation.active(["bill"]).map(fact => [fact.counterparty, fact.amount ?? null]));
+  assert.deepEqual(amounts, { "Example Water": null, "Example Power": null, "Example Gas": { value: 64, currency: "EUR", direction: "debit" } });
+});
+
 test("dates without a zone are read in the owner's timezone", () => {
   assert.equal(zonedTimestamp("2026-11-14", TZ), "2026-11-14T00:00:00+05:30");
   assert.equal(zonedTimestamp("2026-11-14T06:10", TZ), "2026-11-14T06:10:00+05:30");

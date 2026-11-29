@@ -124,6 +124,29 @@ export interface CloudModelGateway {
   used?(machineId: string): CloudModelAdmission | void;
 }
 
+/**
+ * The request body as text, read with a byte limit as it arrives. A body without a length, or with a wrong one, stops
+ * at the limit instead of being held in memory whole.
+ */
+async function boundedBody(request: Request, maxBytes: number): Promise<string> {
+  if (!request.body) return "";
+  const reader = request.body.getReader(), chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) { await reader.cancel().catch(() => undefined); throw new StateError(413, "Request too large"); }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new InputError("Invalid model request"); }
+}
+
 /** Answers one `pi-messages` request. */
 export async function cloudModelRequest(request: Request, gateway: CloudModelGateway): Promise<Response> {
   const token = /^Bearer ([A-Za-z0-9_-]{20,200})$/.exec(request.headers.get("authorization") ?? "")?.[1];
@@ -131,8 +154,7 @@ export async function cloudModelRequest(request: Request, gateway: CloudModelGat
   if (!machine) throw new StateError(401, "Unknown cloud machine");
   const length = Number(request.headers.get("content-length") ?? "0");
   if (length > MAX_REQUEST_BYTES) throw new StateError(413, "Request too large");
-  const text = await request.text();
-  if (text.length > MAX_REQUEST_BYTES) throw new StateError(413, "Request too large");
+  const text = await boundedBody(request, MAX_REQUEST_BYTES);
   let body: Record<string, unknown>;
   try { body = record(JSON.parse(text)); } catch { throw new InputError("Invalid model request"); }
   if (typeof body.model !== "string") throw new InputError("model is required");

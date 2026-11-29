@@ -58,6 +58,8 @@ test("a fired reminder knocks; Done records the answer and Snooze schedules it a
   assert.deepEqual(f.knocks.report(report(again!, "done")), { reminderId: "stretch", action: "done" });
   assert.equal(f.store.answerReminder("stretch", "done", KNOCK_SNOOZE_MINUTES, f.now)!.answer!.outcome, "done");
   assert.deepEqual(f.knocks.status(), { done: 1, snoozed: 1 });
+  f.advance(8 * 86_400_000); f.knocks.nextDue(f.now);
+  assert.deepEqual(f.knocks.status(), {}, "finished knocks are removed after a week");
 });
 
 test("an unanswered knock repeats three minutes apart, a gentle one knocks once, and stale work expires", t => {

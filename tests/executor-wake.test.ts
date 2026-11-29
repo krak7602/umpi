@@ -123,6 +123,19 @@ test("an idle executor waits for a wake with the socket up, polls more often wit
   assert.equal(mac.busy, false);
 });
 
+test("with the wake channel up, an idle knock lane is polled only after a wake", async t => {
+  const mac = executor(t);
+  const wake = { connected: true };
+  mac.useWake(wake);
+  let ticks = 0;
+  mac.useKnocks({ busy: false, wake() {}, async tick() { ticks++; }, async idle() {} } as never);
+  const poll = () => (mac as unknown as { pollKnockLane(): Promise<void> }).pollKnockLane();
+  await poll(); assert.equal(ticks, 1, "the first tick polls once");
+  await poll(); await poll(); assert.equal(ticks, 1, "an idle lane is not polled on every tick");
+  mac.requestPoll(); await poll(); assert.equal(ticks, 2, "a coordinator wake polls it");
+  wake.connected = false; await poll(); await poll(); assert.equal(ticks, 4, "without the channel the lane keeps its own timer");
+});
+
 test("a wake interrupts the idle wait", async t => {
   const mac = executor(t);
   mac.useWake({ connected: true });

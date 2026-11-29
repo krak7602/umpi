@@ -114,7 +114,9 @@ export class ObsyVaultClient implements VaultPlanningClient {
     if (!current || current.text === null) return { status: "conflict", text: null, revision: vaultNoteRevision(null) };
     const lines = current.text.split("\n");
     const before = lines[line];
-    if (before === undefined || before !== expected || !/^\s*[-*+] \[[ xX]\]/.test(before)) return { status: "conflict", text: current.text, revision: vaultNoteRevision(current.text) };
+    // A note saved with Windows line ends keeps them; the app shows the line without its "\r".
+    const bare = (value: string) => value.replace(/\r$/, "");
+    if (before === undefined || bare(before) !== bare(expected) || !/^\s*[-*+] \[[ xX]\]/.test(before)) return { status: "conflict", text: current.text, revision: vaultNoteRevision(current.text) };
     lines[line] = before.replace(/\[[ xX]\]/, checked ? "[x]" : "[ ]");
     const text = lines.join("\n");
     if (text === current.text) return { status: "synced", text, revision: vaultNoteRevision(text) };

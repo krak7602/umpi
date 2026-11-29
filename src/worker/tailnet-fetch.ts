@@ -1,6 +1,7 @@
 /** Routing for the tailnet bridge, kept apart from the container class so it loads outside Workers. */
 const TAILNET_HOST = /^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$/i;
-export function isTailnetUrl(url: URL): boolean { return url.protocol === "https:" && TAILNET_HOST.test(url.hostname); }
+/** The bridge forwards https on the default port only (`containers/tailnet/bridge.mjs` checks the same). */
+export function isTailnetUrl(url: URL): boolean { return url.protocol === "https:" && TAILNET_HOST.test(url.hostname) && !url.port; }
 
 /**
  * A fetch that sends tailnet addresses through the bridge and everything else directly. The target travels in a
@@ -10,6 +11,8 @@ export function tailnetFetch(bridge: (() => { fetch(request: Request): Promise<R
   return async (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
+    // A tailnet name on another port cannot go through the bridge, and nothing outside the tailnet can reach it.
+    if (url.protocol === "https:" && TAILNET_HOST.test(url.hostname) && url.port) throw new Error("A tailnet address is reachable through Umpi's bridge on port 443 only");
     if (!isTailnetUrl(url)) return direct(request);
     if (!bridge) throw new Error("This address is in a tailnet, and Umpi's tailnet bridge is not configured");
     const headers = new Headers(request.headers);
