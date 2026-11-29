@@ -1,0 +1,22 @@
+{
+  "requests": [
+    {
+      "id": "t3r-00000005-0000-4000-8000-000000000000",
+      "machineId": "cloud-bench",
+      "machineLabel": "Bench",
+      "machineHost": "cloud-bench.cloud.umpi.internal",
+      "machineKind": "cloud",
+      "action": {
+        "kind": "send",
+        "threadId": "thread-beds",
+        "message": "Use 90 cm beds."
+      },
+      "summary": "Send a message to a thread.\nMachine: Bench (cloud-bench.cloud.umpi.internal)\nThread ID: thread-beds\nThread title, as Umpi gave it (not checked): Add raised bed layout\nMode: auto\nWhy, in Umpi's words: The owner chose the width.\n\nThe message, complete (15 characters):\n\nUse 90 cm beds.",
+      "threadTitle": "Add raised bed layout",
+      "why": "The owner chose the width.",
+      "status": "pending",
+      "createdAt": "2030-04-08T09:30:00.000Z",
+      "expiresAt": "2030-04-09T09:30:00.000Z"
+    }
+  ]
+}

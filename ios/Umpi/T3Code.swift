@@ -167,7 +167,7 @@ final class T3CodeModel {
     /// What the Work badge counts: approvals and agents waiting on an answer.
     var needsYou: Int { pendingRequests.count + waitingThreads.count }
 
-    private struct Requests: Decodable { var requests: [T3Request] }
+    struct Requests: Decodable { var requests: [T3Request] }
     func loadRequests(_ store: CompanionStore) async {
         guard let transport = store.chatTransport,
               let data = try? await transport.send(path: "/api/device/t3/requests", method: "GET", body: nil),
@@ -185,7 +185,7 @@ final class T3CodeModel {
         return reply.flatMap { try? JSONDecoder().decode(Answer.self, from: $0) }?.text
     }
 
-    private struct Questions: Decodable { var requests: [T3QuestionSet] }
+    struct Questions: Decodable { var requests: [T3QuestionSet] }
     func questions(_ store: CompanionStore, machine: String, thread: String) async -> [T3QuestionSet] {
         guard let transport = store.chatTransport else { return [] }
         var query = URLComponents()
@@ -211,7 +211,7 @@ final class T3CodeModel {
 
     init() { machines = T3CodeModel.saved() }
 
-    private struct List: Decodable { var machines: [T3Machine] }
+    struct List: Decodable { var machines: [T3Machine] }
     struct Started: Decodable { var machine: T3Machine; var authorizeUrl: String }
 
     /// Machines only: quick, no calls to the machines.

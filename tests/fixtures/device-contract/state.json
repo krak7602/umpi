@@ -1,0 +1,135 @@
+{
+  "protocolVersion": 1,
+  "revision": 5,
+  "serverTime": "2030-04-08T09:30:00.000Z",
+  "device": {
+    "id": "phone-contract",
+    "label": "Test phone",
+    "capabilities": [
+      {
+        "id": "notification.schedule",
+        "version": 1,
+        "status": "available"
+      },
+      {
+        "id": "notification.cancel",
+        "version": 1,
+        "status": "available"
+      }
+    ],
+    "revoked": false,
+    "lastSeenAt": "2030-04-08T09:30:00.000Z"
+  },
+  "workflows": [
+    {
+      "id": "watering",
+      "revision": 1,
+      "definition": {
+        "id": "watering",
+        "title": "Watering",
+        "fields": [
+          {
+            "id": "note",
+            "label": "Note",
+            "kind": "text"
+          },
+          {
+            "id": "done",
+            "label": "Done",
+            "kind": "toggle"
+          }
+        ],
+        "actions": []
+      },
+      "values": {
+        "note": "Back beds first",
+        "done": false
+      },
+      "archived": false,
+      "updatedAt": "2030-04-08T09:30:00.000Z"
+    }
+  ],
+  "actions": [
+    {
+      "id": "notify-watering",
+      "deviceId": "phone-contract",
+      "capability": "notification.schedule",
+      "input": {
+        "notificationId": "note-watering",
+        "title": "Watering",
+        "body": "Back beds first",
+        "date": "2030-04-08T18:00:00Z"
+      },
+      "status": "pending",
+      "createdAt": "2030-04-08T09:30:00.000Z",
+      "updatedAt": "2030-04-08T09:30:00.000Z"
+    }
+  ],
+  "jobs": [
+    {
+      "jobId": "job-backup",
+      "command": "printf backup",
+      "cwd": "/workspace",
+      "timeoutMs": 60000,
+      "createdAt": "2030-04-08T09:30:00.000Z",
+      "channel": "telegram",
+      "sessionId": "telegram-session",
+      "version": 1,
+      "status": "pending_approval",
+      "cancelRequested": false
+    }
+  ],
+  "reminders": [
+    {
+      "id": "reminder-seedlings",
+      "text": "Water the tomato seedlings",
+      "dueAt": "2030-04-08T17:00:00.000Z",
+      "channel": "telegram",
+      "version": 1,
+      "status": "scheduled",
+      "createdAt": "2030-04-08T09:30:00.000Z",
+      "intensity": "knock"
+    }
+  ],
+  "choices": [
+    {
+      "id": "choice-mulch",
+      "question": "Which mulch for the beds?",
+      "options": [
+        "Straw",
+        "Wood chips"
+      ],
+      "channel": "telegram",
+      "sessionId": "telegram-session",
+      "status": "pending",
+      "createdAt": "2030-04-08T09:30:00.000Z"
+    }
+  ],
+  "operations": [
+    {
+      "id": "message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000001",
+      "requestId": "app:deadbeef00000000000000000000000000000000000000000000000000000001",
+      "channel": "telegram",
+      "sessionId": "telegram-session",
+      "text": "Also check the shed machine",
+      "status": "admitted",
+      "createdAt": "2030-04-08T09:30:00.000Z",
+      "surface": "app"
+    },
+    {
+      "id": "message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000002",
+      "requestId": "app:deadbeef00000000000000000000000000000000000000000000000000000002",
+      "channel": "telegram",
+      "sessionId": "telegram-session",
+      "text": "Plan the beds for this week",
+      "status": "done",
+      "createdAt": "2030-04-08T09:30:00.000Z",
+      "result": "Here is the week. Seedlings first.",
+      "surface": "app"
+    }
+  ],
+  "extra": {
+    "widget": "bc3003b1a3328e7d"
+  },
+  "pushDeliveries": []
+}

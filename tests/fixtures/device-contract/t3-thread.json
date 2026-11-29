@@ -1,0 +1,28 @@
+{
+  "thread": {
+    "threadId": "thread-beds",
+    "title": "Add raised bed layout",
+    "status": "waiting",
+    "settled": false,
+    "projectId": "proj-garden"
+  },
+  "messages": [
+    {
+      "position": 0,
+      "type": "user_message",
+      "text": "Lay out four beds along the fence.",
+      "by": "user",
+      "at": "2030-04-08T09:00:00.000Z"
+    },
+    {
+      "position": 1,
+      "type": "assistant_message",
+      "text": "Which bed width do you want?",
+      "by": "agent",
+      "truncated": true,
+      "at": "2030-04-08T09:10:00.000Z"
+    }
+  ],
+  "nextPosition": 2,
+  "hasMore": false
+}

@@ -1,0 +1,19 @@
+[
+  {
+    "type": "reply",
+    "operationId": "message:telegram:app:contract",
+    "part": 0,
+    "text": "Checking the beds."
+  },
+  {
+    "type": "reply",
+    "operationId": "message:telegram:app:contract",
+    "part": 0,
+    "working": "calendar_events"
+  },
+  {
+    "type": "reply",
+    "operationId": "message:telegram:app:contract",
+    "done": true
+  }
+]

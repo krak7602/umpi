@@ -1,0 +1,27 @@
+{
+  "reviews": [
+    {
+      "id": "review-garden",
+      "kind": "update",
+      "status": "pending",
+      "topic": "Garden",
+      "source": "Topics/Garden.md",
+      "category": "preferences",
+      "reason": "The owner said mornings suit the beds better.",
+      "before": "Water in the evening.",
+      "after": "Water in the morning.",
+      "changes": [
+        {
+          "op": "remove",
+          "text": "Water in the evening."
+        },
+        {
+          "op": "add",
+          "text": "Water in the morning."
+        }
+      ],
+      "createdAt": "2030-04-08T09:30:00.000Z",
+      "entry": "umpi:memory:review:review-garden"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "requests": [
+    {
+      "requestId": "question-width",
+      "questions": [
+        {
+          "id": "width",
+          "question": "Which bed width do you want?",
+          "header": "Width",
+          "options": [
+            {
+              "label": "90 cm",
+              "description": "Easy to reach across",
+              "value": "90"
+            },
+            {
+              "label": "120 cm"
+            }
+          ],
+          "allowCustomAnswer": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 ---
 title: Phone companion and device acknowledgment
 aliases: [iPhone companion, personal Umpi app, SwiftUI, AlarmKit, device alarms, Mac app, floating chat]
-updated: 2026-11-24
+updated: 2026-11-29
 ---
 
 # Phone companion and device acknowledgment
@@ -234,6 +234,8 @@ The agent tools are `read_companion_state`, `update_companion`, and `request_dev
 | `POST /api/device/cloud/:id/wake` or `/sleep` | Device credential; wakes a [cloud machine](assistant-runtime.md#cloud-machines) from its saved state, or saves and stops it |
 | `DELETE /api/device/cloud/:id` | Device credential; deletes a cloud machine and its saved state |
 | `DELETE /api/device/session` | Device credential; revoke itself |
+
+Contract fixtures tie the JSON of the GET routes that the app decodes to the app's Swift types; see [Checks](../runbooks/local-development.md#checks).
 
 Mutations use `operationId`, `workflowId`, `expectedRevision`, and explicit `create`, `define`, `set_values`, `archive`, `restore`, or `remove`. Missing values remain unchanged; `null` explicitly clears a value. Stale revisions return 409. Replay identities bind the actor and exact request. Pending device actions are retained independently of the recent completed-action window.
 

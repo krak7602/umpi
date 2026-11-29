@@ -1,0 +1,59 @@
+{
+  "machines": [
+    {
+      "id": "cloud-bench",
+      "label": "Bench",
+      "host": "cloud-bench.cloud.umpi.internal",
+      "status": "connected",
+      "addedAt": "2030-04-08T09:30:00.000Z",
+      "kind": "cloud",
+      "connectedAt": "2030-04-08T09:30:00.000Z",
+      "expiresAt": "2030-05-08T09:30:00.000Z",
+      "threads": [
+        {
+          "threadId": "thread-beds",
+          "title": "Add raised bed layout",
+          "status": "waiting",
+          "settled": false,
+          "projectId": "proj-garden",
+          "project": "garden-planner",
+          "createdAt": "2030-04-07T15:00:00.000Z",
+          "updatedAt": "2030-04-08T09:10:00.000Z",
+          "model": "model-a",
+          "branch": "feature/beds",
+          "pullRequests": 1
+        },
+        {
+          "threadId": "thread-review",
+          "title": "Review watering schedule",
+          "status": "completed",
+          "settled": true,
+          "projectId": "proj-garden",
+          "project": "garden-planner",
+          "updatedAt": "2030-04-08T08:00:00.000Z",
+          "subagent": true
+        }
+      ]
+    },
+    {
+      "id": "cloud-shed",
+      "label": "Shed",
+      "host": "cloud-shed.cloud.umpi.internal",
+      "status": "connected",
+      "addedAt": "2030-04-08T09:30:00.000Z",
+      "kind": "cloud",
+      "connectedAt": "2030-04-08T09:30:00.000Z",
+      "expiresAt": "2030-04-18T09:30:00.000Z",
+      "asleep": true,
+      "threads": [
+        {
+          "threadId": "thread-pots",
+          "title": "Sort seed pots by size",
+          "status": "idle",
+          "settled": true,
+          "updatedAt": "2030-04-06T18:00:00.000Z"
+        }
+      ]
+    }
+  ]
+}

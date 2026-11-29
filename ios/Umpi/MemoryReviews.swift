@@ -52,7 +52,7 @@ struct MemoryReview: Codable, Equatable, Identifiable, Sendable {
     /// The review whose card is this chat entry.
     func review(entry: String) -> MemoryReview? { reviews.first { $0.entry == entry } }
 
-    private struct List: Decodable { var reviews: [MemoryReview] }
+    struct List: Decodable { var reviews: [MemoryReview] }
 
     func load(_ store: CompanionStore) async {
         guard let transport = store.chatTransport,

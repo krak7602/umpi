@@ -162,7 +162,7 @@ struct SettingsView: View {
         }
     }
 
-    private struct ChatSettings: Codable { var notify: String; var version: Int }
+    struct ChatSettings: Codable { var notify: String; var version: Int }
     private func loadNotify() async {
         guard let transport = store.chatTransport, let data = try? await transport.send(path: "/api/device/chat/settings", method: "GET", body: nil),
               let settings = try? JSONDecoder().decode(ChatSettings.self, from: data) else { return }

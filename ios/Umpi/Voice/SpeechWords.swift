@@ -26,7 +26,7 @@ import Observation
         version = UserDefaults.standard.integer(forKey: Self.versionKey)
     }
 
-    private struct List: Codable { var words: [String]; var version: Int }
+    struct List: Codable { var words: [String]; var version: Int }
 
     /// Fetches the list from the coordinator; keeps the copy when it cannot.
     func refresh(_ store: CompanionStore) async {

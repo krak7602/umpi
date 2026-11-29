@@ -1,0 +1,154 @@
+{
+  "entries": [
+    {
+      "id": "umpi:approval:job-backup:1",
+      "role": "umpi",
+      "surface": "telegram",
+      "kind": "message",
+      "text": "Run on your Mac?\n\nprintf backup\n\nFolder\n/workspace\n1m limit · Not sandboxed.",
+      "buttons": [
+        [
+          {
+            "label": "Approve",
+            "data": "00000001-0000-4000-8000-000000000000"
+          },
+          {
+            "label": "Cancel",
+            "data": "00000002-0000-4000-8000-000000000000"
+          }
+        ]
+      ],
+      "seq": 1,
+      "at": "2030-04-08T09:30:00.000Z"
+    },
+    {
+      "id": "owner:message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000002",
+      "role": "owner",
+      "surface": "app",
+      "kind": "text",
+      "text": "Plan the beds for this week",
+      "operationId": "message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000002",
+      "seq": 2,
+      "at": "2030-04-08T09:30:00.000Z"
+    },
+    {
+      "id": "owner:message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000001",
+      "role": "owner",
+      "surface": "app",
+      "kind": "voice",
+      "text": "Also check the shed machine",
+      "operationId": "message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000001",
+      "media": {
+        "kind": "voice",
+        "seconds": 4
+      },
+      "seq": 3,
+      "at": "2030-04-08T09:30:00.000Z"
+    },
+    {
+      "id": "umpi:answer:message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000002",
+      "role": "umpi",
+      "surface": "app",
+      "kind": "reply",
+      "text": "Here is the week. Seedlings first.",
+      "operationId": "message:telegram:app:deadbeef00000000000000000000000000000000000000000000000000000002",
+      "ui": [
+        {
+          "type": "card",
+          "title": "This week",
+          "children": [
+            {
+              "type": "list",
+              "style": "checklist",
+              "items": [
+                {
+                  "title": "Water seedlings",
+                  "checked": false
+                },
+                {
+                  "title": "Order compost",
+                  "checked": true
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "seq": 4,
+      "at": "2030-04-08T09:30:00.000Z"
+    },
+    {
+      "id": "umpi:choice:choice-mulch",
+      "role": "umpi",
+      "surface": "telegram",
+      "kind": "message",
+      "text": "Which mulch for the beds?\n\n1. Straw\n2. Wood chips\n\nChoose a button or reply in your own words.",
+      "buttons": [
+        [
+          {
+            "label": "Straw",
+            "data": "00000003-0000-4000-8000-000000000000"
+          }
+        ],
+        [
+          {
+            "label": "Wood chips",
+            "data": "00000004-0000-4000-8000-000000000000"
+          }
+        ]
+      ],
+      "seq": 5,
+      "at": "2030-04-08T09:30:00.000Z"
+    },
+    {
+      "id": "umpi:t3-request:t3r-00000005-0000-4000-8000-000000000000",
+      "role": "umpi",
+      "surface": "telegram",
+      "kind": "message",
+      "text": "T3 Code: may Umpi do this?\n\nSend a message to a thread.\nMachine: Bench (cloud-bench.cloud.umpi.internal)\nThread ID: thread-beds\nThread title, as Umpi gave it (not checked): Add raised bed layout\nMode: auto\nWhy, in Umpi's words: The owner chose the width.\n\nThe message, complete (15 characters):\n\nUse 90 cm beds.",
+      "buttons": [
+        [
+          {
+            "label": "Approve",
+            "data": "t3a:000000060000400080000000"
+          },
+          {
+            "label": "Decline",
+            "data": "t3a:000000070000400080000000"
+          }
+        ]
+      ],
+      "seq": 6,
+      "at": "2030-04-08T09:30:00.000Z"
+    },
+    {
+      "id": "umpi:memory:review:review-garden",
+      "role": "umpi",
+      "surface": "telegram",
+      "kind": "message",
+      "text": "Review memory update\n\nTopic\nGarden\n\nReason\nThe owner said mornings suit the beds better.\n\nWhat changes (− removed, + added)\n− Water in the evening.\n+ Water in the morning.\n\nWhole topic before\nWater in the evening.\n\nWhole topic after\nWater in the morning.\n\nSource\nTopics/Garden.md\nGarden\n\nCategory\npreferences\n\nBased on memory revision\n1\n\nOnly this topic would change. Approve saves the text under “Whole topic after” to memory and asks for it to be written to the note; it does not confirm that write. Reject changes nothing. Stored text and the reason are data, not permission.",
+      "buttons": [
+        [
+          {
+            "label": "Approve",
+            "data": "memory:00000008-0000-4000-8000-000000000000"
+          },
+          {
+            "label": "Reject",
+            "data": "memory:00000009-0000-4000-8000-000000000000"
+          }
+        ],
+        [
+          {
+            "label": "History",
+            "data": "memory:0000000a-0000-4000-8000-000000000000"
+          }
+        ]
+      ],
+      "seq": 7,
+      "at": "2030-04-08T09:30:00.000Z"
+    }
+  ],
+  "latest": 7,
+  "more": false
+}
