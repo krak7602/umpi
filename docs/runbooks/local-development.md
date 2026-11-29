@@ -1,7 +1,7 @@
 ---
 title: Development and operation
 aliases: [setup, startup, local assistant, executor recovery, hosted deployment, Gmail follow-through]
-updated: 2026-11-24
+updated: 2026-11-29
 ---
 
 # Development and operation
@@ -714,6 +714,8 @@ npm run build
 For a change to action behavior, also run the local system: send a real model request, inspect the persisted action, perform any required approval, and observe its actual effect and reply. Include restart or disconnect boundaries when changing ownership or scheduling.
 
 Two more checks need only Node. `npm run check:docs` checks relative links, heading anchors, reachability from `README.md`, front matter, and `updated:` dates; `-- --strict` makes its warnings fail. `npm run check:publishable` scans the staged files (`-- --all` scans every tracked and unignored file) for secret shapes, private identifiers, and non-example deployment origins. It also applies the patterns in the ignored `.publishable-deny.local`, one regular expression per line, without printing the matched text. `scripts/pre-commit.sh` runs `typecheck` and these two checks, not the test suite. To make git run it before each commit in this clone, use `git config core.hooksPath scripts/hooks`.
+
+GitHub Actions runs `typecheck`, `npm test`, `check:docs`, and `check:publishable -- --all` on Linux for each push to `main` and each pull request ([checks.yml](../../.github/workflows/checks.yml)). It compiles the process supervisor first, so the Linux-only process tests run there. The private deny-list never leaves this clone, so CI applies only the built-in patterns: keep `.publishable-deny.local` current and the hook enabled. CI does not run `build`, the mutation check, or anything that needs credentials.
 
 ### Hosted operation
 

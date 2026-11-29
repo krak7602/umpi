@@ -1,0 +1,41 @@
+# Runs on every push to main and every pull request, including pull requests from forks.
+# The same checks as scripts/pre-commit.sh, plus the test suite. The private deny-list
+# (.publishable-deny.local) is never in the repository, so here check:publishable applies only
+# its built-in patterns. Linux also runs the process-supervisor tests that macOS skips.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # check:docs reads commit dates to compare with each page's `updated:` date.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Build the Linux process supervisor
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror src/coding/process-supervisor.c -o "$RUNNER_TEMP/umpi-coding-supervisor"
+          echo "UMPI_CODING_SUPERVISOR=$RUNNER_TEMP/umpi-coding-supervisor" >> "$GITHUB_ENV"
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check:docs
+      - run: npm run check:publishable -- --all

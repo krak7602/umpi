@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { Store, type Database } from "../src/worker/store.js";
-import { T3ActionRequests, t3ActionTools } from "../src/worker/t3-actions.js";
+import { T3ActionRequests, describe, t3ActionTools } from "../src/worker/t3-actions.js";
 import { T3CodeStore, T3Error, T3Unreachable, type T3Action, type T3Machine, type T3ThreadState } from "../src/worker/t3-code.js";
 import { T3Watcher, t3WatchTools } from "../src/worker/t3-watch.js";
 import { telegramUpdate } from "../src/worker/transport.js";
@@ -125,7 +125,7 @@ test("an action for a Mac that does not answer is held, retried, and sent once w
   f.fake.offline = true;
   const ran = await f.watcher.run("mac", { kind: "send", threadId: "th-1", message: "commit and push" }, "app-req-1", "app", "Fix the login bug");
   assert.equal(ran.held?.status, "held");
-  assert.match(f.notices()[0]!.text, /^Work Mac did not answer, so Umpi holds this and sends it when the machine is back:\n\nSend to "Fix the login bug" on Work Mac:\n\ncommit and push$/);
+  assert.match(f.notices()[0]!.text, /^Work Mac did not answer, so Umpi holds this and sends it when the machine is back:\n\nSend to "Fix the login bug" \(thread th-1\) on Work Mac:\n\ncommit and push$/);
   f.at(MINUTE); await f.watcher.drive();
   assert.equal(f.fake.acted.length, 0, "not before its retry time");
   f.at(2 * MINUTE); await f.watcher.drive();
@@ -243,4 +243,9 @@ test("the T3 store tells a machine that did not answer from one that refused, an
   assert.deepEqual(states.get("t1"), { threadId: "t1", title: "Fix", status: "completed", pendingRequests: 0, updatedAt: "2026-11-04T10:05:00Z", branch: "fix/login", pullRequests: 1,
     run: { id: "r2", status: "completed", requestedAt: "2026-11-04T10:00:00Z", completedAt: "2026-11-04T10:05:00Z" } });
   assert.equal(states.get("gone"), undefined);
+});
+
+test("a held notice cuts a long message and says how much it left out", () => {
+  const text = describe({ kind: "send", threadId: "th-1", message: "x".repeat(650) }, "Work Mac", "Fix\nthe login bug");
+  assert.match(text, /^Send to "Fix the login bug" \(thread th-1\) on Work Mac:\n\nx{600}… \(50 more characters not shown\)$/);
 });

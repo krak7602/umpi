@@ -116,10 +116,14 @@ export function approvalCard(action: T3Action, machine: { label: string; host?: 
     ...(last ? [`${last[0]}, complete (${last[1].length} characters):`, last[1]] : [])].join("\n\n");
 }
 
-/** A short summary for notices about held actions. Not an approval card: it cuts long text and may leave out the thread ID. */
+/**
+ * A short summary for notices about held actions, which were already approved or asked for. Not an approval card: it
+ * cuts long text, and says how much it cut. The thread ID always shows, since the title is Umpi's own words.
+ */
 export function describe(action: T3Action, machine: string, threadTitle?: string): string {
-  const quote = (text: string) => text.length > 600 ? `${text.slice(0, 600)}…` : text;
-  const thread = (id: string) => threadTitle ? `"${threadTitle}"` : `thread ${id}`;
+  const quote = (text: string) => text.length > 600 ? `${text.slice(0, 600)}… (${text.length - 600} more characters not shown)` : text;
+  const title = threadTitle ? note(threadTitle) : "";
+  const thread = (id: string) => title ? `"${title}" (thread ${id})` : `thread ${id}`;
   switch (action.kind) {
     case "send": return `Send to ${thread(action.threadId)} on ${machine}:\n\n${quote(action.message)}`;
     case "start": return `Start a thread "${action.title}" on ${machine}${action.project ? ` in ${action.project}` : ""}${action.branch ? ` on a new branch ${action.branch}` : action.worktree ? " in a new worktree" : ""}:\n\n${quote(action.message)}`;
