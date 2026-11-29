@@ -169,7 +169,9 @@ int main(int argc, char **argv) {
         if (input != 0 && input >= 0) { dup2(input, 0); close(input); }
         execvp(argv[4], &argv[4]);
         int error = errno;
-        (void)write(execution_error[1], &error, sizeof(error));
+        /* Nothing more can be done if this fails: the parent then reports no execution error, and exit 127 remains. */
+        ssize_t written = write(execution_error[1], &error, sizeof(error));
+        (void)written;
         _exit(127);
     }
     close(gate[0]);
@@ -215,7 +217,8 @@ int main(int argc, char **argv) {
                 return 125;
             }
             int error = 0;
-            (void)read(execution_error[0], &error, sizeof(error));
+            /* A successful exec closes the pipe without writing, so a short read means no execution error. */
+            if (read(execution_error[0], &error, sizeof(error)) != (ssize_t)sizeof(error)) error = 0;
             dprintf(3, "UMPI_SUPERVISOR_V1 CLEAN %d %d %d\n", main_code(main_status), error, stopped_reason);
             return 0;
         }
