@@ -39,7 +39,7 @@ import { browserExtension, browserOwnerTools, BROWSER_OWNER_INSTRUCTIONS } from 
 import { SUBAGENT_INSTRUCTIONS, type SubagentRuntime } from "./subagent-runtime.js";
 import { assistantSubagentExtension } from "./subagent-profile.js";
 import type { SubagentScope } from "./subagent-types.js";
-import type { ChatLog } from "./chat.js";
+import { hostnameForms, type ChatLog } from "./chat.js";
 import { speechWordTools, type SpeechWordStore } from "./speech-words.js";
 import { t3CodeTools, type T3CodeStore } from "./t3-code.js";
 import { t3ActionTools, type T3ActionRequests } from "./t3-actions.js";
@@ -151,7 +151,8 @@ export function buildProfiles(s: ProfileSources): Profiles {
   const briefReview = noted("brief-review", guardBriefReviewTools), dreamReview = noted("dream-review", guardDreamReviewTools);
 
   // A link the owner wrote in the shared chat may be read. Background sessions, the nightly run included, get no owner links.
-  const ownerWrote = (url: string, id: string) => !s.store.isBackgroundSession(id) && ownerWroteUrl(s.chat.ownerTexts(new URL(url).hostname), url);
+  // An international host is searched for as typed (Unicode) as well as in the form the URL parser gives (Punycode).
+  const ownerWrote = (url: string, id: string) => !s.store.isBackgroundSession(id) && ownerWroteUrl(s.chat.ownerTexts(hostnameForms(new URL(url).hostname)), url);
   const web = webTools({ key: s.webKey, usage: s.webUsage, foreground: webForeground(id => s.store.isBackgroundSession(id) && !s.dream.ownsSession(id)), ownerWrote });
   // Watches are set up in the owner's own conversation only: not by a review, the nightly run, or a subagent.
   const seen = new WebSeenStore(s.webUsage.db, s.webUsage.now), ownOnly = webForeground(id => s.store.isBackgroundSession(id));

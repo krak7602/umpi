@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import type { Database } from "../src/worker/store.js";
-import { DecisionUnavailable, Decisions, EffortTally, SPOKEN_EFFORT, chooseEffort, decisionTools, wasCorrection, type WorkersAi } from "../src/worker/decisions.js";
+import { DecisionUnavailable, Decisions, EffortTally, SPOKEN_EFFORT, chooseEffort, decisionTools, fitState, wasCorrection, type WorkersAi } from "../src/worker/decisions.js";
 
 function database(t: TestContext): Database {
   const sqlite = new DatabaseSync(":memory:"); t.after(() => sqlite.close());
@@ -124,4 +124,41 @@ test("a typed turn waits at most 0.8 seconds for its effort, and a late answer k
   const spoken = chooseEffort(new Decisions(database(t), never, () => 1_000), "thanks!", undefined, SPOKEN_EFFORT);
   t.mock.timers.tick(700);
   assert.equal(await spoken, "low", "a spoken turn keeps its own limit and fallback");
+});
+
+test("a long text is cut so its JSON form fits the state limit, whatever it holds", async t => {
+  for (const unit of ["a", "\"", "\n", "\u0001", "\u00e9", "\ud83c\udf3f"]) {
+    const cut = fitState(unit.repeat(70_000));
+    assert.ok(JSON.stringify(cut).length <= 60_000, `${JSON.stringify(unit)}: ${JSON.stringify(cut).length}`);
+    assert.ok(JSON.stringify(cut).length > 50_000, "nearly the whole limit is used");
+    assert.doesNotMatch(cut, /[\uD800-\uDBFF]$/, "no half of a surrogate pair at the end");
+  }
+  assert.equal(fitState("short"), "short");
+  const sent: number[] = [];
+  const decisions = new Decisions(database(t), { async run(_model, input) { sent.push(JSON.stringify((input as { state: unknown }).state).length); return { answers: { x: { value: null } } }; } }, () => 1_000);
+  // Quotes double in JSON: before, a text cut to 60,000 characters was refused as too large.
+  await decisions.ask("x", "\"".repeat(70_000), { urgent: QUESTIONS.urgent }).catch(() => undefined);
+  await decisions.extract("x", "line\n".repeat(20_000), { x: { type: "text" } });
+  assert.equal(sent.length, 2, "both calls reached the model");
+  assert.ok(sent.every(size => size <= 60_000));
+});
+
+test("an effort answer that comes after the time limit is dropped without an unhandled rejection", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let reject!: (error: unknown) => void;
+  const decisions = new Decisions(database(t), { run: () => new Promise((_, no) => { reject = no; }) }, () => 1_000);
+  const unhandled: unknown[] = [], listener = (error: unknown) => { unhandled.push(error); };
+  process.on("unhandledRejection", listener); t.after(() => process.off("unhandledRejection", listener));
+  const chosen = chooseEffort(decisions, "plan my week", undefined);
+  t.mock.timers.tick(800);
+  assert.equal(await chosen, "high", "a late answer keeps the fallback");
+  reject(new Error("late failure"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
+});
+
+test("the decision budget resets at the start of the next month in UTC", t => {
+  const decisions = new Decisions(database(t), { async run() { return {}; } }, () => 0, () => Date.parse("2026-12-15T10:00:00Z"));
+  assert.equal(decisions.budgetUsed(), true);
+  assert.equal(new Date(decisions.budgetResetsAt()).toISOString(), "2027-01-01T00:00:00.000Z");
 });

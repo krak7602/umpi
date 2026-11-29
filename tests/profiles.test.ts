@@ -9,7 +9,7 @@ import type { Extension, ToolExecutionApi, ToolRegistration } from "@earendil-wo
 import { coreContextSection } from "../src/worker/core-context.js";
 import { backgroundTools } from "../src/worker/proactive-runtime.js";
 import { buildProfiles, NIGHTLY_ONLY_TOOLS, subagentScope, type Profiles } from "../src/worker/profiles.js";
-import { OUTSIDE_TEXT_TOOLS, OWNER_DIRECTED_TOOLS } from "../src/worker/provenance.js";
+import { OUTSIDE_TEXT_TOOLS, OWNER_DIRECTED_TOOLS, REVIEW_SCOPED_TOOLS, TOOL_TRUST_CLASS } from "../src/worker/provenance.js";
 import { StateError } from "../src/worker/store.js";
 import { profileFixture } from "./support/profile-fixture.js";
 
@@ -25,13 +25,14 @@ const CLASSES: Record<string, { has(name: string): boolean; names: Iterable<stri
   "nightly-only": { has: name => NIGHTLY_ONLY_TOOLS.includes(name), names: NIGHTLY_ONLY_TOOLS },
   "outside-text": { has: name => OUTSIDE_TEXT_TOOLS.has(name), names: OUTSIDE_TEXT_TOOLS },
   "owner-directed": { has: name => OWNER_DIRECTED_TOOLS.has(name), names: OWNER_DIRECTED_TOOLS },
+  "review-scoped": { has: name => REVIEW_SCOPED_TOOLS.has(name), names: REVIEW_SCOPED_TOOLS },
 };
 const ABOUT = [
   "Who can call what. Built by tests/profiles.test.ts from buildProfiles in src/worker/profiles.ts; do not edit by hand.",
   "To accept a change: UPDATE_MANIFEST=1 npm test, then review the diff of this file.",
   "profiles: the tools each kind of conversation is given. owner: the owner conversation. background: a background review, the nightly run included. coding, browser: a task's own conversation. delegation: the subagent tools, also carried by owner and coding. assistantChild, codingChild: a subagent.",
   "guards: the wrappers profiles.ts applied to the tool, innermost first; the last one runs first. The coding, browser, and child profiles are guarded inside coding-tools.ts, browser-tools.ts, and subagent-profile.ts; those checks are not listed here.",
-  "classes: background-list = a background review may call it (backgroundTools). nightly-only = in a background review, only the nightly run may call it. outside-text = its result is text the owner did not write (OUTSIDE_TEXT_TOOLS). owner-directed = it runs only on the owner's own request (OWNER_DIRECTED_TOOLS). The last two take effect where the provenance guard wraps the tool.",
+  "classes: background-list = a background review may call it (backgroundTools). nightly-only = in a background review, only the nightly run may call it. outside-text = its result is text the owner did not write (OUTSIDE_TEXT_TOOLS). owner-directed = it runs only on the owner's own request (OWNER_DIRECTED_TOOLS). review-scoped = an owner-directed tool a background review may also call for its own commitment (REVIEW_SCOPED_TOOLS). The last three take effect where the provenance guard wraps the tool.",
   "namesWithoutTool: names in a class that no profile has.",
 ];
 
@@ -111,10 +112,21 @@ test("each profile's guards and classes agree", t => {
   for (const tool of profiles.background.tools ?? []) {
     // A review's tool list holds a foreground tool only when the background list or the nightly list names it.
     if (profiles.guards(tool).includes("background")) assert.ok(backgroundTools.has(tool.name) || NIGHTLY_ONLY_TOOLS.includes(tool.name), tool.name);
-    assert.equal(OWNER_DIRECTED_TOOLS.has(tool.name), false, `${tool.name} acts without a card; a review must not have it`);
+    // A review may hold an owner-directed tool only when it is scoped to the review's own commitment, by the review guards.
+    assert.equal(OWNER_DIRECTED_TOOLS.has(tool.name) && !REVIEW_SCOPED_TOOLS.has(tool.name), false, `${tool.name} acts without a card; a review must not have it`);
+    if (REVIEW_SCOPED_TOOLS.has(tool.name)) assert.deepEqual(profiles.guards(tool), ["planning-review", "mail-review", "brief-review", "dream-review"], `${tool.name} is scoped by the review guards`);
   }
   for (const name of [...backgroundTools, ...NIGHTLY_ONLY_TOOLS]) assert.ok(profiles.background.tools?.some(tool => tool.name === name), `${name} is on a background list but is no tool`);
   for (const name of ["assistantChild", "codingChild", "browser"] as const) for (const tool of profiles[name].tools ?? []) assert.equal(/^(spawn|message|cancel)_subagent$/.test(tool.name), false, `${name} cannot delegate`);
+});
+
+test("every tool of every profile has a trust class, and every class names a real tool", t => {
+  const profiles = buildProfiles(profileFixture(t).sources);
+  const tools = new Set(PROFILE_NAMES.flatMap(name => (profiles[name].tools ?? []).map(tool => tool.name)));
+  const missing = [...tools].filter(name => !Object.hasOwn(TOOL_TRUST_CLASS, name)).sort();
+  assert.deepEqual(missing, [], `Give each new tool a class in TOOL_TRUST_CLASS (src/worker/provenance.ts): ${missing.join(", ")}`);
+  assert.deepEqual(Object.keys(TOOL_TRUST_CLASS).filter(name => !tools.has(name)).sort(), [], "a class names a tool that no profile has");
+  for (const name of REVIEW_SCOPED_TOOLS) assert.equal(TOOL_TRUST_CLASS[name], "mutates_owner_state", name);
 });
 
 test("the prompt a profile sends does not grow by more than 5% unnoticed", t => {
@@ -151,7 +163,10 @@ test("an ordinary background review cannot use web search or history; the nightl
   assert.deepEqual(JSON.parse((await call(nightly.background.tools, "search_history", "night-review", { query: "celadon glaze" })).text), { matches: [] });
   assert.doesNotMatch((await call(nightly.background.tools, "read_history", "night-review", { period: "2027-03" })).text, /does not authorize/);
   // The nightly run's wider list is for the nightly-only tools, not for everything.
-  assert.match((await call(nightly.owner.tools, "create_reminder", "night-review")).text, /does not authorize that action/);
+  // create_reminder needs the owner's own request, so the provenance guard, the outermost, refuses it first.
+  const reminder = await call(nightly.owner.tools, "create_reminder", "night-review");
+  assert.equal(reminder.refused, true);
+  assert.match(reminder.text, /this is a background review, not the owner's conversation/);
 });
 
 test("the web tools themselves refuse a background session that is not the nightly run", async t => {

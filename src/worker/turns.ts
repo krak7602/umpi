@@ -27,7 +27,7 @@ export interface TurnHost {
   backgroundActionable(op: Operation): boolean;
   /** Whether the review of a background turn is still the current one of its session. */
   backgroundCurrent(op: Operation): boolean;
-  /** Writes the result of a turn the model has ended. */
+  /** Writes the result of a turn the model has ended. Not called for a background turn the driver stopped itself. */
   finish(op: Operation, answer: TurnAnswer): Promise<void>;
   /** A wait ended with an error that is not its own time limit. */
   resultFailed(error: unknown): void;
@@ -66,17 +66,34 @@ export class Turns {
         await this.host.prepare(op);
         if (store.operation(op.id)?.status === "admitted") {
           await this.host.beforeSubmit(op);
-          await harness.submit(store.modelContent(op), { session: op.sessionId, operationId: op.id });
-          store.submitted(op.id);
+          // The owner can end the turn while it is still admitted, such as by talking over a spoken reply.
+          if (store.operation(op.id)?.status === "admitted") {
+            await harness.submit(store.modelContent(op), { session: op.sessionId, operationId: op.id });
+            // Ended during the submit: the run the submit started is stopped, so no reply follows a turn that is over.
+            if (store.operation(op.id)?.status === "admitted") store.submitted(op.id);
+            else await harness.abort({ session: op.sessionId, operationId: op.id });
+          }
         }
       }
       return store.operation(op.id)?.status === "submitted";
     } finally { this.submitting.delete(op.id); }
   }
 
-  /** The request path: submits a turn in the request that admitted it, then wakes the coordinator, which follows it. */
+  /**
+   * The request path: submits a turn in the request that admitted it, then wakes the coordinator, which follows it.
+   * The turn is already durable, so a failed submit does not fail the request: the failure is recorded and the
+   * coordinator is woken, and its stage submits the turn again and retries with its own backoff. Without that wake an
+   * admitted turn asks for no run (`nextDue`) and would wait for an unrelated one.
+   */
   async submitDirect(op: Operation): Promise<void> {
-    if (await this.submitOwner(op)) await this.host.wake();
+    let submitted: boolean;
+    try { submitted = await this.submitOwner(op); }
+    catch (error) {
+      this.host.driveFailed(error);
+      await this.host.wake();
+      return;
+    }
+    if (submitted) await this.host.wake();
   }
 
   /** The coordinator's stage. One turn that fails does not hold back the others. */
@@ -150,7 +167,9 @@ export class Turns {
         if (store.operation(op.id)?.status !== "submitted") return;
         continue;
       } finally { clearTimeout(timer); }
-      await this.host.finish(op, answer);
+      // The driver stopped a background turn whose review may no longer run: its end is that decision, not a model failure.
+      if (op.background && answer.status !== "done" && !this.host.backgroundActionable(op)) store.settle(op.id, "Background review is no longer actionable.", true);
+      else await this.host.finish(op, answer);
       await this.host.wake();
       return;
     }

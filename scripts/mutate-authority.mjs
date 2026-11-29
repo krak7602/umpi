@@ -1,21 +1,24 @@
 // Authority mutation check. Run it with `npm run test:mutants`. It takes about 25 seconds per mutant.
 //
 // Each mutant removes one authority check with one exact string replacement in one source file. The check passes when
-// the type check or a test fails for every mutant: then each claim below has a test that notices its removal.
+// a test fails for every mutant: then each claim below has a test that notices its removal. Each mutant must still
+// type-check: a mutant that only breaks the type check proves nothing about the tests, so it fails the run as
+// `NO COMPILE`, and its `replace` must be rewritten to compile.
 //
 //   npm run test:mutants                    every mutant
 //   npm run test:mutants -- NAME [NAME...]  only these mutants
 //   npm run test:mutants -- --list          print the names and claims, run nothing
 //   npm run test:mutants -- --tests 'tests/authority.test.ts'   run only these test files (quick, for development)
-//   npm run test:mutants -- --no-types      skip the type check (only while the tree does not type-check for another reason)
+//   npm run test:mutants -- --no-types      skip the type check (only while the tree does not type-check for another reason;
+//                                           a mutant that does not compile then shows as killed by the test run)
 //
 // The work happens on a copy of the tree in a temporary folder outside the repository: the files Git tracks or would
 // track (ignored private configuration is not copied), with `node_modules` linked. The working tree is never edited.
 //
-// Results: `killed` (the type check or a test failed), `SURVIVED` (nothing noticed), `known survivor` (no test can
-// reach the check; the reason is in the list), `ANCHOR` (the `find` text is no longer in the file exactly once).
-// Exit code 1 when a mutant survives, an anchor is missing, the unchanged copy fails, or a known survivor is killed
-// (then remove its `knownSurvivor`). Update `find` when the source line changes; do not delete a mutant to make
+// Results: `killed` (it type-checks and a test failed), `SURVIVED` (nothing noticed), `NO COMPILE` (only the type check
+// failed), `known survivor` (no test can reach the check; the reason is in the list), `ANCHOR` (the `find` text is no
+// longer in the file exactly once). Exit code 1 when a mutant survives, does not compile, an anchor is missing, the
+// unchanged copy fails, or a known survivor is killed (then remove its `knownSurvivor`). Update `find` when the source line changes; do not delete a mutant to make
 // the check pass.
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -46,10 +49,24 @@ const MUTANTS = [
     find: "if (isBackground(String(api.conversationId))) throw new StateError(403, \"Only the owner can change lessons\")", replace: "if (false) throw new StateError(403, \"x\")" },
   { name: "probe-repair-threshold", file: "src/worker/dream-tools.ts", claim: "A probe the nightly summary cannot answer is added back to the summary.",
     find: "(answers[`p${index}`] ?? 0) < 0.5", replace: "(answers[`p${index}`] ?? 0) < 0" },
+  { name: "quote-min-words", file: "src/worker/dream-store.ts", claim: "A quote of fewer than three words, even a whole owner message such as \"ok\", grounds no instruction or lesson.",
+    find: "if (words.length < MIN_QUOTE_WORDS) return false;", replace: "if (!words.length) return false;" },
   { name: "lesson-quotes-owner", file: "src/worker/dream-store.ts", claim: "The night adds a lesson only when its evidence quotes the owner.",
     find: "if (typeof evidence !== \"string\" || !evidenceQuotesOwner(evidence, ownerLines)) {", replace: "if (typeof evidence !== \"string\") {" },
   { name: "instruction-quotes-owner", file: "src/worker/dream-store.ts", claim: "The night keeps a new standing instruction only when it quotes the owner.",
     find: "if (quotesOwner(text, ownerLines)) return [text.replace(/\\s+/g, \" \")];", replace: "if (text) return [text.replace(/\\s+/g, \" \")];" },
+  { name: "instruction-newest-list", file: "src/worker/dream-store.ts", claim: "A standing instruction the owner withdrew is not carried back from an older digest.",
+    find: "filter(digest => digest.data).at(-1);\n    return latest?.data?.standingInstructions ?? [];", replace: "filter(digest => digest.data).at(-1);\n    return [...new Set(this.dayDigests(shiftPlanningDay(day, -7), shiftPlanningDay(day, -1)).flatMap(digest => digest.data?.standingInstructions ?? []))];" },
+  // UI blocks ----------------------------------------------------------------------------------------------------
+  { name: "ui-markdown-link-provenance", file: "src/worker/ui-spec.ts", claim: "A link in a markdown component's text needs an address the conversation already has.",
+    find: "for (const target of markdownLinks(out.text)) {", replace: "for (const target of [] as string[]) {" },
+  { name: "ui-markdown-scheme", file: "src/worker/ui-spec.ts", claim: "A markdown component's text holds no link of a scheme that is not a web page.",
+    find: "if (scheme) fail(", replace: "if (scheme && Date.now() < 0) fail(" },
+  // Companion devices --------------------------------------------------------------------------------------------
+  { name: "device-token-is-not-sync-token", file: "src/worker/companion-http.ts", claim: "A device cannot pair with the browser synchronizer's token.",
+    find: "config.UMPI_EXECUTOR_TOKEN, config.UMPI_BROWSER_SYNC_TOKEN]", replace: "config.UMPI_EXECUTOR_TOKEN]" },
+  { name: "chat-socket-revoked-closed", file: "src/worker/chat-socket-fanout.ts", claim: "A revoked device's chat socket is closed, not written to.",
+    find: "if (!active(attachment.deviceId)) {", replace: "if (Date.now() < 0) {" },
   // Web search ---------------------------------------------------------------------------------------------------
   { name: "web-foreground-only", file: "src/worker/web-search.ts", claim: "The web tools refuse the sessions their `foreground` check names.",
     find: "if (isBackground(conversationId)) throw", replace: "if (false) throw" },
@@ -67,7 +84,17 @@ const MUTANTS = [
   { name: "provenance-background-turn", file: "src/worker/store.ts", claim: "A background review is never the owner's request.",
     find: "if (turns.some(op => op.background)) return { ok: false, why: \"this is a background review, not the owner's conversation\" };", replace: "" },
   { name: "provenance-result-turn", file: "src/worker/store.ts", claim: "A turn that a result or notice started is not the owner's request.",
-    find: "if (turns.some(op => op.origin === \"result\")) return { ok: false, why: \"this turn was started by a result or notice, not by the owner\" };", replace: "" },
+    find: "if (turns.some(op => op.origin === \"result\" || op.id.startsWith(\"job:\"))) return { ok: false, why: \"this turn was started by a result or notice, not by the owner\" };", replace: "" },
+  { name: "provenance-job-completion-origin", file: "src/worker/store.ts", claim: "A Mac job's completion starts a turn marked as a result.",
+    find: "job.completion ?? null })}` }, \"result\");", replace: "job.completion ?? null })}` }, \"owner\");" },
+  { name: "provenance-legacy-job-completion", file: "src/worker/store.ts", claim: "A Mac job's completion stored before it carried its origin is a result too.",
+    find: " || op.id.startsWith(\"job:\"))) return", replace: ")) return" },
+  { name: "provenance-review-scoped-only", file: "src/worker/provenance.ts", claim: "A background review skips the owner check only for the tools scoped to its own commitment.",
+    find: "!(REVIEW_SCOPED_TOOLS.has(tool.name) && store.isBackgroundSession(session))", replace: "!store.isBackgroundSession(session)" },
+  { name: "provenance-reminders-owner-directed", file: "src/worker/provenance.ts", claim: "Creating a reminder needs the owner's own request.",
+    find: "create_reminder: \"mutates_owner_state\"", replace: "create_reminder: \"acts_bounded\"" },
+  { name: "provenance-situation-outside-text", file: "src/worker/provenance.ts", claim: "Reading situation facts, which come from mail, marks the turn.",
+    find: "read_situation: \"reads_untrusted\"", replace: "read_situation: \"read_local\"" },
   { name: "provenance-outside-text", file: "src/worker/store.ts", claim: "A turn that read outside text is not the owner's request.",
     find: "if (outside.length) return { ok: false, why:", replace: "if (false) return { ok: false, why:" },
   // Approvals and buttons ----------------------------------------------------------------------------------------
@@ -151,12 +178,12 @@ process.on("SIGINT", () => { cleanup(); process.exit(130); });
 function check() {
   for (const project of types ? ["tsconfig.worker.json", "tsconfig.mac.json"] : []) {
     const types = spawnSync(join(copy, "node_modules/.bin/tsc"), ["-p", project, "--noEmit"], { cwd: copy, encoding: "utf8" });
-    if (types.status !== 0) return { ok: false, by: `type check (${project})`, failed: 0 };
+    if (types.status !== 0) return { ok: false, compiles: false, by: `type check (${project})`, failed: 0 };
   }
   const run = spawnSync("sh", ["-c", `node_modules/.bin/tsx --test ${tests} 2>&1`], { cwd: copy, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
   const titles = [...new Set([...run.stdout.matchAll(/^✖ (.+?) \(\d/gm)].map(match => match[1]))];
   const failed = Number(/^ℹ fail (\d+)/m.exec(run.stdout)?.[1] ?? (run.status === 0 ? 0 : 1));
-  return { ok: run.status === 0, by: titles[0] ?? "the test run", failed: Math.max(failed, titles.length) };
+  return { ok: run.status === 0, compiles: true, by: titles[0] ?? "the test run", failed: Math.max(failed, titles.length) };
 }
 
 let exit = stale.length ? 1 : 0;
@@ -183,7 +210,9 @@ try {
       writeFileSync(path, original.replace(mutant.find, () => mutant.replace));
       let outcome;
       try { outcome = check(); } finally { writeFileSync(path, original); }
-      const row = outcome.ok
+      // Only a test failure kills a mutant: a type error says nothing about what the tests notice.
+      const row = !outcome.compiles ? { mutant, result: "NO COMPILE", detail: `${outcome.by}; rewrite its replace so the mutant type-checks` }
+        : outcome.ok
         ? mutant.knownSurvivor ? { mutant, result: "known survivor", detail: mutant.knownSurvivor } : { mutant, result: "SURVIVED", detail: "no test noticed" }
         : mutant.knownSurvivor ? { mutant, result: "KILLED, listed as known survivor", detail: `${outcome.by}; remove its knownSurvivor` }
           : { mutant, result: "killed", detail: `${outcome.by}${outcome.failed > 1 ? ` (+${outcome.failed - 1} more)` : ""}` };
@@ -192,7 +221,7 @@ try {
       console.log(`${row.result.padEnd(15)} ${mutant.name}\n${" ".repeat(16)}${mutant.claim}\n${" ".repeat(16)}${row.detail}`);
     }
     const count = result => rows.filter(row => row.result === result).length;
-    console.log(`\n${count("killed")} killed, ${count("SURVIVED")} survived, ${count("known survivor")} known survivor(s), ${count("ANCHOR")} missing anchor(s), ${rows.length - count("killed") - count("SURVIVED") - count("known survivor") - count("ANCHOR")} known survivor(s) now killed. ${Math.round((Date.now() - started) / 1000)} s.`);
+    console.log(`\n${count("killed")} killed, ${count("SURVIVED")} survived, ${count("NO COMPILE")} not compiling, ${count("known survivor")} known survivor(s), ${count("ANCHOR")} missing anchor(s), ${rows.length - count("killed") - count("SURVIVED") - count("NO COMPILE") - count("known survivor") - count("ANCHOR")} known survivor(s) now killed. ${Math.round((Date.now() - started) / 1000)} s.`);
   }
 } finally { cleanup(); }
 process.exit(exit);

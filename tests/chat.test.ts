@@ -4,7 +4,9 @@ import { DatabaseSync } from "node:sqlite";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import type { Capability } from "../src/shared/companion.js";
 import { record } from "../src/shared/protocol.js";
-import { ChatLog, type ChatEntry } from "../src/worker/chat.js";
+import { ChatLog, hostnameForms, type ChatEntry } from "../src/worker/chat.js";
+import { closeDeviceSockets, sendToActive } from "../src/worker/chat-socket-fanout.js";
+import { ownerWroteUrl } from "../src/worker/web-search.js";
 import { SpeechWordStore } from "../src/worker/speech-words.js";
 import { SPOKEN_TURN_NOTE, cutOffNote, interruptedReply } from "../src/worker/speech-relay.js";
 import { Store, type Database } from "../src/worker/store.js";
@@ -138,8 +140,8 @@ test("the app reads history in pages, changes the notification setting, and send
   assert.equal(op.surface, "app"); assert.equal(op.channel, "telegram");
   const again = await companionRequest(request("/api/device/messages", token, { id: "m1", text: "Hi from the phone" }), f.context);
   assert.equal(record(await again!.json()).id, op.id, "a resent message is admitted once");
-  const file = await companionRequest(request("/api/device/messages", token, { id: "m2", file: { name: "plan.md", data: Buffer.from("Rice once a day.").toString("base64") } }), f.context);
-  assert.match(String(f.owner.modelContent(f.owner.operation(String(record(await file!.json()).id))!)), /<owner-file name="plan\.md">\nRice once a day\.\n<\/owner-file>$/);
+  const file = await companionRequest(request("/api/device/messages", token, { id: "m2", file: { name: "plan.md", data: Buffer.from("Water the ferns once a day.").toString("base64") } }), f.context);
+  assert.match(String(f.owner.modelContent(f.owner.operation(String(record(await file!.json()).id))!)), /<owner-file name="plan\.md">\nWater the ferns once a day\.\n<\/owner-file>$/);
   const video = await companionRequest(request("/api/device/messages", token, { id: "mv", text: "Look at this", images: [{ data: Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64"), mimeType: "image/jpeg" }],
     context: "Video: 4 frames attached. Speech: water the plants.", media: { kind: "video", seconds: 4, count: 4 } }), f.context);
   const videoOp = f.owner.operation(String(record(await video!.json()).id))!;
@@ -334,4 +336,115 @@ test("only the owner's own messages count as what the owner wrote", t => {
   assert.deepEqual(f.chat.ownerTexts("Example.org"), ["Read example.org/docs/setup for me"]);
   assert.deepEqual(f.chat.ownerTexts("pricing"), [], "a link only Umpi wrote is not the owner's");
   assert.deepEqual(f.chat.ownerTexts(""), []);
+});
+
+test("two test alerts in the same millisecond are two entries", t => {
+  const f = fixture(t);
+  const chat = new ChatLog(f.db, () => Date.parse("2026-11-03T09:00:00Z"));
+  const first = chat.testAlert(), second = chat.testAlert();
+  assert.notEqual(first.seq, second.seq);
+  assert.equal(chat.nextPush()!.seq, first.seq);
+});
+
+test("Umpi's own messages that hold the words do not use up the owner-text limit", t => {
+  const f = fixture(t);
+  f.owner.admit("tg:1", "The ferry list is at https://ferries.example/coast", "telegram", "telegram-session", { kind: "telegram-text" });
+  for (let index = 0; index < 30; index++) f.owner.enqueue(`proactive:${index}`, "telegram", `Reminder ${index}: check https://ferries.example/coast`);
+  assert.deepEqual(f.chat.ownerTexts("ferries.example", 5), ["The ferry list is at https://ferries.example/coast"]);
+  assert.deepEqual(f.chat.ownerTexts(["absent.example", "ferries.example"], 5).length, 1, "any of several forms matches");
+});
+
+test("an international host the owner typed in Unicode is found by its Punycode form", t => {
+  const f = fixture(t);
+  f.owner.admit("tg:1", "Order from https://bücher.example/list today", "telegram", "telegram-session", { kind: "telegram-text" });
+  const url = "https://xn--bcher-kva.example/list";
+  assert.deepEqual(hostnameForms(new URL(url).hostname), ["xn--bcher-kva.example", "bücher.example"]);
+  assert.deepEqual(f.chat.ownerTexts(new URL(url).hostname), [], "the parser's form is not what the owner typed");
+  assert.equal(ownerWroteUrl(f.chat.ownerTexts(hostnameForms(new URL(url).hostname)), url), true);
+  assert.deepEqual(hostnameForms("xn--zz.example"), ["xn--zz.example"], "a label that does not decode is searched as it is");
+});
+
+class FakeSocket {
+  sent: string[] = []; closed?: [number, string];
+  constructor(private readonly deviceId: string) {}
+  deserializeAttachment() { return { kind: "umpi-chat", deviceId: this.deviceId }; }
+  send(text: string) { if (this.closed) throw new Error("closed"); this.sent.push(text); }
+  close(code: number, reason: string) { this.closed = [code, reason]; }
+}
+// ChatSocket's `changed` and `broadcast` both send through `sendToActive`; the Workers lifecycle it adds is not loadable here.
+test("a revoked device's chat socket is closed by a reply frame as well as by a chat change, and signing out closes it at once", () => {
+  const phone = new FakeSocket("phone-1"), tablet = new FakeSocket("tablet-1"), revoked = new Set<string>();
+  const active = (id: string) => !revoked.has(id), open = [phone, tablet];
+  assert.equal(sendToActive(open, active, JSON.stringify({ type: "reply", text: "Hel" })), 2);
+  revoked.add("tablet-1");
+  assert.equal(sendToActive(open, active, JSON.stringify({ type: "reply", text: "Hello" })), 1);
+  assert.deepEqual(tablet.closed, [1008, "revoked"], "the revoked device hears nothing more of the reply");
+  assert.equal(tablet.sent.length, 1);
+  assert.equal(closeDeviceSockets(open, "phone-1", "signed out"), 1);
+  assert.deepEqual(phone.closed, [1008, "signed out"]);
+  assert.equal(closeDeviceSockets([{ send() {}, close() {}, deserializeAttachment: () => ({ kind: "other" }) }], "phone-1", "x"), 0, "another capability's socket is left alone");
+});
+
+test("signing out or revoking a device closes its open chat sockets", async t => {
+  const f = fixture(t);
+  const closed: string[] = [];
+  const context = { ...f.context, closeDevice: (id: string) => { closed.push(id); } };
+  const token = pair(f.companion);
+  assert.equal((await companionRequest(request("/api/device/session", token, undefined, "DELETE"), context))!.status, 200);
+  assert.deepEqual(closed, ["phone-1"]);
+  await assert.rejects(companionRequest(request("/api/device/chat", token), context), /invalid or revoked/);
+  const second = randomBytes(32).toString("base64url");
+  f.companion.claimPairing({ code: f.companion.createPairing()!.code, token: second, deviceId: "phone-2", label: "Phone", capabilities });
+  assert.equal((await companionRequest(request("/api/companion/devices/phone-2", config.UMPI_CONTROL_TOKEN, undefined, "DELETE"), context))!.status, 200);
+  assert.deepEqual(closed, ["phone-1", "phone-2"]);
+});
+
+test("a choice answered in the app, or by an app button on a message Telegram also showed, is replied to in the app", async t => {
+  const f = fixture(t);
+  const token = pair(f.companion);
+  f.owner.createChoice("trip", "Which train?", ["Early", "Late"], "telegram", "telegram-session");
+  const answered = await companionRequest(request("/api/device/choices/trip/answer", token, { answer: "Early" }), f.context);
+  assert.equal(answered!.status, 202);
+  const op = f.owner.operation(String(record(await answered!.json()).id))!;
+  assert.equal(op.surface, "app", "the reply stays in the app");
+  f.owner.settle(op.id, "The early train it is.");
+  assert.equal(f.owner.deliveries(`answer:${op.id}`).length, 0, "nothing is sent to Telegram");
+  // A button on a message that reached Telegram: the app press names the Telegram message, and still answers in the app.
+  f.owner.createChoice("seat", "Which seat?", ["Window", "Aisle"], "telegram", "telegram-session");
+  const delivery = f.owner.readyDeliveries().find(item => item.groupId === "choice:seat")!;
+  f.owner.beginDelivery(delivery.id); f.owner.finishDelivery(delivery.id, "sent", undefined, 41);
+  const window = f.owner.delivery(delivery.id)!.replyMarkup!.inline_keyboard[0]![0]!.callback_data;
+  const pressed = f.owner.resolveTelegramCallback(window, 41, "app");
+  assert.equal(f.owner.operation(pressed.operationId!)!.surface, "app");
+  // The same kind of press in Telegram is answered in Telegram.
+  f.owner.createChoice("bag", "Which bag?", ["Small", "Large"], "telegram", "telegram-session");
+  const bag = f.owner.readyDeliveries().find(item => item.groupId === "choice:bag")!;
+  f.owner.beginDelivery(bag.id); f.owner.finishDelivery(bag.id, "sent", undefined, 42);
+  const small = f.owner.delivery(bag.id)!.replyMarkup!.inline_keyboard[0]![0]!.callback_data;
+  assert.equal(f.owner.operation(f.owner.resolveTelegramCallback(small, 42).operationId!)!.surface, undefined);
+});
+
+test("app images are checked for type and for their combined size before they are admitted", async t => {
+  const f = fixture(t);
+  const token = pair(f.companion);
+  const image = (characters: number, mimeType = "image/png") => ({ data: "A".repeat(characters), mimeType });
+  await assert.rejects(companionRequest(request("/api/device/messages", token, { id: "i1", text: "Look", images: [image(8, "image/svg+xml")] }), f.context), /Images must be image\/jpeg/);
+  await assert.rejects(companionRequest(request("/api/device/messages", token, { id: "i2", text: "Look", images: [image(500_000), image(500_000), image(500_000)] }), f.context), /images together are larger/);
+  const ok = await companionRequest(request("/api/device/messages", token, { id: "i3", text: "Look", images: [image(400_000), image(400_000)] }), f.context);
+  assert.equal(ok!.status, 202);
+});
+
+test("a device token cannot be the browser synchronizer's token either, and only a checked request reports itself", async t => {
+  const f = fixture(t);
+  const sync = randomBytes(32).toString("base64url"), seen: string[] = [];
+  const context = { ...f.context, config: { ...config, UMPI_BROWSER_SYNC_TOKEN: sync }, authenticated: () => { seen.push("checked"); } };
+  const claim = (token: string) => companionRequest(new Request("https://coordinator.example/api/device/pair", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: f.companion.createPairing()!.code, token, deviceId: "phone-9", label: "Phone", capabilities }) }), context);
+  await assert.rejects(claim(sync), /independently generated/);
+  assert.deepEqual(seen, [], "a pairing claim carries no credential");
+  await assert.rejects(companionRequest(request("/api/device/chat", "wrong-token-".repeat(4)), context));
+  assert.deepEqual(seen, [], "a refused credential is not reported");
+  const token = pair(f.companion);
+  await companionRequest(request("/api/device/chat", token), context);
+  assert.deepEqual(seen, ["checked"]);
 });

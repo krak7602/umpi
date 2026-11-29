@@ -96,6 +96,8 @@ import { MAX_VOICE_NOTE_BYTES, MAX_VOICE_NOTE_SECONDS, VoiceNoteError, type Tele
 import { classifyModelError, describeModelFailure, type ModelFailure } from "../model/failure.js";
 import { ModelFallback } from "./model-fallback.js";
 import { Turns, setThinkingLevel, type TurnHost } from "./turns.js";
+import { PublicOrigin, reconcileIssue, resolveTimezone, watchNoteWrites } from "./assistant-support.js";
+import type { NoteEditor } from "./journal.js";
 
 export { CodingWorker, BrowserWorker, TailnetBridge, CloudMachine };
 
@@ -245,7 +247,8 @@ class Coordinator extends LifecycleCapability {
     this.failures = failed.length ? this.failures + 1 : 0;
     // A fault is retried soon, and then less often; it never replaces the wake the other subsystems need.
     const retryAt = failed.length ? Date.now() + retryDelay(this.failures) : Infinity;
-    if (failed.length) a.modelIssue = `Coordinator reconciliation failed in: ${failed.join(", ")}. Other work continued; a retry is scheduled. Protected status lists the faults.`;
+    // The fault message stays while a stage fails, and is cleared by the first run in which every stage ran.
+    a.modelIssue = reconcileIssue(a.modelIssue, failed);
     const wakeAt = await nextWake(stages, failed, retryAt, (stage, error) => a.faults.record(`reconcile:${stage}:due`, error));
     if (Number.isFinite(wakeAt)) return { rescheduleAt: wakeAt };
   }
@@ -283,7 +286,10 @@ export class Assistant extends Agent<Env> {
   private readonly timezone: string;
   private readonly configurationIssue?: string;
   private readonly obsyVault?: ObsyVaultClient;
+  /** The vault as planning and the journal write through it: each write moves the widgets' stamp. */
+  private readonly noteWriter?: VaultPlanningClient & NoteEditor;
   private readonly obsyIssue?: string;
+  private readonly publicOrigin: PublicOrigin;
   modelIssue?: string;
   lastModelFailure?: ModelFailure & { at: string };
   readonly modelFallback: ModelFallback;
@@ -325,7 +331,7 @@ export class Assistant extends Agent<Env> {
     // One bridge for every machine: tailnet addresses go through it, T3 Connect addresses go direct.
     const bridge = env.TAILNET_BRIDGE && env.UMPI_TAILSCALE_AUTHKEY ? () => env.TAILNET_BRIDGE!.getByName("tailnet") : undefined;
     this.t3 = new T3CodeStore(this.store.db, cloudFetch(env.CLOUD_MACHINE ? id => env.CLOUD_MACHINE!.getByName(id) : undefined, tailnetFetch(bridge)));
-    this.store.db.all("CREATE TABLE IF NOT EXISTS umpi_public_origin (id INTEGER PRIMARY KEY, origin TEXT NOT NULL)");
+    this.publicOrigin = new PublicOrigin(this.store.db);
     this.cloud = new CloudMachines(this.store.db, this.t3, {
       stub: id => env.CLOUD_MACHINE!.getByName(id),
       start: () => this.cloudStart(),
@@ -336,11 +342,15 @@ export class Assistant extends Agent<Env> {
     this.t3Requests = new T3ActionRequests(this.store.db, this.store, this.t3);
     this.providerId = env.UMPI_MODEL_PROVIDER || DEFAULT_PROVIDER;
     this.modelId = env.UMPI_MODEL_ID || DEFAULT_MODEL;
-    this.timezone = env.UMPI_TIMEZONE || "UTC";
+    // Every store below formats times in this zone; an invalid one would throw from their constructors.
+    const zone = resolveTimezone(env.UMPI_TIMEZONE);
+    this.timezone = zone.timezone;
+    if (zone.issue) this.configurationIssue = zone.issue;
     if (env.OBSY_LIBRARY && env.UMPI_OBSY_PREFIX !== undefined) {
       try { this.obsyVault = new ObsyVaultClient(env.OBSY_LIBRARY, env.UMPI_OBSY_PREFIX, DEFAULT_VAULT_SCOPE); }
       catch { this.obsyIssue = "Invalid UMPI_OBSY_PREFIX; use an empty prefix or one that ends in /"; }
     }
+    if (this.obsyVault) this.noteWriter = watchNoteWrites(this.obsyVault, () => this.widgets.noteChanged());
     this.proactive = new ProactiveStore(this.store, this.timezone);
     this.t3Watch = new T3Watcher(this.store.db, this.store, this.t3, { quiet: now => this.proactive.quiet(now), timezone: this.timezone });
     this.t3Requests.watcher = this.t3Watch;
@@ -362,7 +372,7 @@ export class Assistant extends Agent<Env> {
     this.dream.refExists = ref => refExists({ dream: this.dream, mail: this.mail }, ref);
     const systemOwned = (id: string) => this.mail.ownsCommitment(id) || this.brief.ownsCommitment(id) || this.planning.ownsCommitment(id) || this.dream.ownsCommitment(id);
     this.journal = new JournalRuntime(new JournalStore(this.store.db), this.proactive, {
-      vault: () => this.vaultClient(), editor: () => this.obsyVault, planning: this.planning, situation: this.situation, mail: this.mail,
+      vault: () => this.vaultClient(), editor: () => this.noteWriter, planning: this.planning, situation: this.situation, mail: this.mail,
       calendarCredentials: () => this.config.UMPI_CALENDAR_CREDENTIALS, ownedCommitment: systemOwned,
       track: work => this.lifecycle.trackAlarmWork(work), wake: () => this.coordinator.wake(),
     });
@@ -370,8 +380,7 @@ export class Assistant extends Agent<Env> {
       systemOwned, (events, now) => this.journal.calendarEvents(events, now));
     this.coding = new CodingStore(this.store);
     this.browser = new BrowserStore(this.store);
-    let fallbackZone = this.timezone;
-    try { new Intl.DateTimeFormat("en-US", { timeZone: fallbackZone }).format(); } catch { fallbackZone = "UTC"; }
+    const fallbackZone = this.timezone;
     this.modelFallback = new ModelFallback(this.store.db, () => env.UMPI_ANTHROPIC_FALLBACK_KEY, fallbackZone, (groupId, text) => this.store.enqueue(groupId, "telegram", text));
     this.contextHealth = new ContextHealth(this.store.db);
     this.faults = new FaultLedger(this.store.db);
@@ -426,9 +435,8 @@ export class Assistant extends Agent<Env> {
     let model: PiModel | undefined;
     try {
       model = selectAssistantModel(models, this.providerId, this.modelId);
-      new Intl.DateTimeFormat("en-US", { timeZone: this.timezone }).format();
     } catch {
-      this.configurationIssue = "Invalid UMPI_MODEL_PROVIDER, UMPI_MODEL_ID or UMPI_TIMEZONE; configure an available subscription model and IANA timezone";
+      this.configurationIssue = `Invalid UMPI_MODEL_PROVIDER or UMPI_MODEL_ID; configure an available subscription model.${zone.issue ? ` ${zone.issue}` : ""}`;
     }
     this.model = model;
     const registry = createRegistry();
@@ -551,7 +559,7 @@ export class Assistant extends Agent<Env> {
   }
 
   private vaultClient(): VaultPlanningClient | undefined {
-    return this.obsyVault;
+    return this.noteWriter;
   }
 
   async syncMainSessionModels(): Promise<void> {
@@ -626,17 +634,25 @@ export class Assistant extends Agent<Env> {
       track: work => { this.lifecycle.trackAlarmWork(work); },
     };
   }
-  /** Sets this owner turn's reasoning effort from a decision on the message; anything unclear keeps high. */
+  /**
+   * Sets this owner turn's reasoning effort from a decision on the owner's own words; anything unclear keeps high. A
+   * turn a result or notice started is not the owner's message: it runs at high effort and is not counted.
+   */
   private async prepareOwnerTurn(op: Operation): Promise<void> {
     if (this.store.isBackgroundSession(op.sessionId)) return;
     const before = this.store.recentOperations(false).find(other => other.id !== op.id && other.channel === op.channel && other.status === "done" && other.result);
     const previous = before?.result;
-    const effort = await chooseEffort(this.decisions, op.modelInput ?? op.text, previous, op.ownerSource?.spoken ? SPOKEN_EFFORT : undefined);
+    if (op.origin === "result") {
+      await setThinkingLevel(await this.harness.conversation(op.sessionId), MAIN_THINKING_LEVEL, BACKGROUND_CONTEXT);
+      return;
+    }
+    // `text` is what the owner typed or said; `modelInput` adds Umpi's own context notes, which would decide the effort instead.
+    const effort = await chooseEffort(this.decisions, op.text, previous, op.ownerSource?.spoken ? SPOKEN_EFFORT : undefined);
     this.efforts[effort]++;
     this.effortTally.turn(effort);
     this.store.setEffort(op.id, effort);
     // Did this message correct the reply before it? Asked beside the turn, never in its way; only an owner's own message counts.
-    if (before?.effort && previous && op.origin !== "result") {
+    if (before?.effort && previous) {
       const was = before.effort;
       this.lifecycle.trackAlarmWork(wasCorrection(this.decisions, op.text, previous).then(corrected => { if (corrected !== undefined) this.effortTally.followed(was, corrected); }).catch(() => undefined));
     }
@@ -677,10 +693,11 @@ export class Assistant extends Agent<Env> {
   async interruptSpoken(operationId: string, heard?: string): Promise<string | undefined> {
     const op = this.store.operation(operationId);
     if (!op?.ownerSource?.spoken || op.surface !== "app") return undefined;
-    if (this.store.interrupt(operationId, interruptedReply, heard)) {
-      this.speech.get(operationId)?.finish();
-      await this.harness.abort({ session: op.sessionId, operationId });
-    }
+    const running = this.store.interrupt(operationId, interruptedReply, heard);
+    // The phone stops reading in both cases. A turn that was still admitted is settled now; when its submit was
+    // already under way, the turn driver stops the run it started (turns.ts).
+    this.speech.get(operationId)?.finish();
+    if (running) await this.harness.abort({ session: op.sessionId, operationId });
     return cutOffNote(heard ?? this.spokenText(operationId));
   }
 
@@ -774,7 +791,7 @@ export class Assistant extends Agent<Env> {
    * Runs one button of a message Umpi sent. A Telegram press names its Telegram message; an app press names the chat
    * entry, which is bound to the same message when it reached Telegram. Returns the answer text and the new keyboard.
    */
-  private async pressButton(data: string, messageId: number | undefined, groupId?: string): Promise<ButtonResult> {
+  private async pressButton(data: string, messageId: number | undefined, groupId?: string, surface: "telegram" | "app" = messageId === undefined ? "app" : "telegram"): Promise<ButtonResult> {
     await this.coordinator.wake();
     try {
       // T3 Code approvals answer the same way from Telegram and the app.
@@ -802,7 +819,7 @@ export class Assistant extends Agent<Env> {
         ?? await handlePlanningCallback(this.planningRuntime, data, binding)
         ?? handleScheduleCallback(this.proactive, data, binding)
         ?? await handleMemoryTelegramCallback(await this.harness.pi(), BACKGROUND_CONTEXT, this.store, data, binding)
-        ?? this.store.resolveTelegramCallback(data, binding);
+        ?? this.store.resolveTelegramCallback(data, binding, surface);
       if (this.store.hasForegroundInput()) this.proactive.deferForForeground();
       return { text: result.text, replyMarkup: result.replyMarkup };
     } finally { await this.coordinator.wake(); }
@@ -814,7 +831,8 @@ export class Assistant extends Agent<Env> {
     if (!entry || entry.role !== "umpi" || !entry.buttons?.some(row => row.some(button => button.data === data))) throw new StateError(409, "This button is no longer available");
     const groupId = entry.id.slice("umpi:".length);
     const sent = this.store.deliveries(groupId).filter(delivery => delivery.status === "sent" && delivery.messageId !== undefined && delivery.replyMarkup).at(-1);
-    const result = await this.pressButton(data, sent?.messageId, groupId);
+    // Pressed in the app: an answer it starts stays in the app, even when the message also reached Telegram.
+    const result = await this.pressButton(data, sent?.messageId, groupId, "app");
     if (result.replyMarkup) {
       this.chat.setButtons(seq, result.replyMarkup);
       if (sent?.messageId !== undefined && telegramEnabled(this.config)) await editTelegramKeyboard(sent.messageId, result.replyMarkup, this.config).catch(() => undefined);
@@ -935,7 +953,7 @@ export class Assistant extends Agent<Env> {
    * first label (umpi.<domain>), so they share the certificate that covers the domain's first-level names.
    */
   private machineDomain(): string | undefined {
-    const origin = this.store.db.all<{ origin: string }>("SELECT origin FROM umpi_public_origin WHERE id=1")[0]?.origin;
+    const origin = this.publicOrigin.read();
     const labels = origin ? new URL(origin).hostname.split(".") : [];
     return labels.length >= 3 && !origin!.includes(".workers.dev") ? labels.slice(1).join(".") : undefined;
   }
@@ -943,7 +961,7 @@ export class Assistant extends Agent<Env> {
   /** What every cloud machine start needs, or undefined when cloud machines are not set up. */
   private cloudStart(): Omit<CloudMachineStart, "modelToken"> | undefined {
     const env = this.env as Env;
-    const origin = this.store.db.all<{ origin: string }>("SELECT origin FROM umpi_public_origin WHERE id=1")[0]?.origin;
+    const origin = this.publicOrigin.read();
     const modelUrl = env.UMPI_CLOUD_MODEL_URL || (origin ? `${origin}/api/cloud/model` : undefined);
     if (!env.CLOUD_MACHINE || !env.CODING_ARCHIVE || !modelUrl || !this.models) return undefined;
     const ids = [this.modelId, "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].filter((id, index, all) => all.indexOf(id) === index);
@@ -999,9 +1017,7 @@ export class Assistant extends Agent<Env> {
 
   async onRequest(request: Request): Promise<Response> {
     try {
-      // Umpi's own public address, for cloud machines to reach the model gateway.
       const origin = new URL(request.url);
-      if (origin.protocol === "https:") this.store.db.all("INSERT INTO umpi_public_origin VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin", origin.origin);
       if (origin.pathname === "/api/cloud/stopping" && request.method === "POST") {
         const token = /^Bearer ([A-Za-z0-9_-]{20,200})$/.exec(request.headers.get("authorization") ?? "")?.[1];
         const stopping = token ? this.cloud.stopping(token) : undefined;
@@ -1016,6 +1032,9 @@ export class Assistant extends Agent<Env> {
       }
       const companion = await companionRequest(request, {
         companion: this.companion, config: this.config, wake: () => this.coordinator.wake(), chat: this.chat, speechWords: this.speechWords,
+        // Umpi's own public address is learnt only from a request whose credential was checked.
+        authenticated: () => { this.publicOrigin.record(request.url); },
+        closeDevice: deviceId => { this.chatSocket?.closeDevice(deviceId); },
         admitApp: (id, deviceId, message) => this.admitApp(id, deviceId, message),
         interrupt: (operationId, heard) => this.interruptSpoken(operationId, heard),
         press: (seq, data) => this.pressChatButton(seq, data),
@@ -1035,7 +1054,7 @@ export class Assistant extends Agent<Env> {
         decideT3: async (id, approve) => {
           const button = this.t3Requests.button(id, approve);
           const seq = this.chat.seqOf(button.groupId);
-          const result = seq !== undefined ? await this.pressChatButton(seq, button.data) : await this.pressButton(button.data, undefined, button.groupId);
+          const result = seq !== undefined ? await this.pressChatButton(seq, button.data) : await this.pressButton(button.data, undefined, button.groupId, "app");
           return { text: result.text };
         },
         memoryReviews: async () => deviceMemoryReviews(await this.harness.pi(), BACKGROUND_CONTEXT, this.store),
@@ -1044,7 +1063,7 @@ export class Assistant extends Agent<Env> {
           await reconcileMemoryTelegram(await this.harness.pi(), BACKGROUND_CONTEXT, this.store);
           const button = memoryDecisionButton(this.store, id, decision);
           const seq = this.chat.seqOf(button.groupId);
-          const result = seq !== undefined ? await this.pressChatButton(seq, button.data) : await this.pressButton(button.data, undefined, button.groupId);
+          const result = seq !== undefined ? await this.pressChatButton(seq, button.data) : await this.pressButton(button.data, undefined, button.groupId, "app");
           return { text: result.text };
         },
         setWidgetActions: async value => ({ actions: this.widgets.setActions(value) }),
@@ -1066,6 +1085,8 @@ export class Assistant extends Agent<Env> {
         return t3CallbackPage(await this.t3.finish(state, url.searchParams.get("code")?.slice(0, 2_000) || undefined, url.searchParams.get("error")?.slice(0, 100) || undefined));
       }
       await authorize(request, this.config);
+      // Umpi's own public address, for cloud machines to reach the model gateway: only after the credential check.
+      this.publicOrigin.record(request.url);
       const path = new URL(request.url).pathname;
       const coding = await codingExecutorRequest(request, this.codingRuntime)
         ?? await codingRequest(request, this.codingRuntime, () => this.session("control"));
@@ -1209,6 +1230,10 @@ export class Assistant extends Agent<Env> {
             await answerTelegramCallback(input.callbackId, error.message, this.config);
             return Response.json({ ok: true, rejected: true });
           }
+          // The app's copy of the message changes with Telegram's, so its buttons are not left to press again.
+          const group = result.replyMarkup ? this.store.groupOfMessage(input.messageId) : undefined;
+          const seq = group === undefined ? undefined : this.chat.seqOf(group);
+          if (seq !== undefined && result.replyMarkup) this.chat.setButtons(seq, result.replyMarkup);
           await Promise.all([
             answerTelegramCallback(input.callbackId, result.text, this.config),
             result.replyMarkup ? editTelegramKeyboard(input.messageId, result.replyMarkup, this.config) : Promise.resolve(),

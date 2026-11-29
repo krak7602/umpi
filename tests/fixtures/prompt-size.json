@@ -1,13 +1,13 @@
 {
   "about": "Characters of instruction sections plus tool definitions (name, description, parameters) per profile, without the owner's core context. tests/profiles.test.ts fails when a total grows by more than 5% over the number here. To accept a change: UPDATE_MANIFEST=1 npm test.",
   "owner": {
-    "instructions": 23680,
-    "tools": 81126,
-    "total": 104806
+    "instructions": 23870,
+    "tools": 81160,
+    "total": 105030
   },
   "background": {
-    "instructions": 13019,
+    "instructions": 13027,
     "tools": 36223,
-    "total": 49242
+    "total": 49250
   }
 }

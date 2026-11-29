@@ -11,7 +11,8 @@ import { UI_LIMITS, UI_TONES, uiCatalogText, validateUiSpec } from "./ui-spec.js
  *
  * What a block cannot do is the point of the checks here. It holds no code action: Approve and Decline exist only on
  * cards that code writes from a stored request. A link or an open button takes only an address the conversation
- * already has (a search result, a page link, or the owner's own), like `read_web_page`, so a block cannot carry
+ * already has (a search result, a page link, or the owner's own), like `read_web_page`. The same holds for every link
+ * in a markdown component's text, which also takes no scheme but http and https. So a block cannot carry
  * private text out in an address the owner taps. A send button sends its own label, so the owner sends exactly the
  * words they see.
  */
@@ -33,7 +34,7 @@ function result(run: () => Promise<unknown>): Promise<ToolExecutionResult> {
 
 export function uiTools(store: Store, chat: ChatLog, options: UiToolOptions): ToolRegistration[] {
   return [
-    defineTool({ name: "show_ui", description: `Add one UI block under the reply you are writing. spec is one component: an object with a type and that type's properties; containers take children. A property with ? is optional. tone is one of ${UI_TONES.join(", ")}; align is start, center, or end; icon and name take an SF Symbol name. At most ${UI_LIMITS.nodes} components, ${UI_LIMITS.depth} levels deep. A url must be one web_search returned, a link on a page you read, or one the owner wrote.\n${uiCatalogText()}\nExample: {"type":"card","title":"Trains to the coast","children":[{"type":"table","columns":[{"title":"Leaves"},{"title":"Arrives"},{"title":"Fare","align":"end"}],"rows":[["07:10","09:25","420"],["09:40","11:50","380"]]},{"type":"button","label":"Remind me at 6:30 for the 07:10","action":"send"}]}`,
+    defineTool({ name: "show_ui", description: `Add one UI block under the reply you are writing. spec is one component: an object with a type and that type's properties; containers take children. A property with ? is optional. tone is one of ${UI_TONES.join(", ")}; align is start, center, or end; icon and name take an SF Symbol name. At most ${UI_LIMITS.nodes} components, ${UI_LIMITS.depth} levels deep. A url, and every link in markdown text, must be one web_search returned, a link on a page you read, or one the owner wrote.\n${uiCatalogText()}\nExample: {"type":"card","title":"Trains to the coast","children":[{"type":"table","columns":[{"title":"Leaves"},{"title":"Arrives"},{"title":"Fare","align":"end"}],"rows":[["07:10","09:25","420"],["09:40","11:50","380"]]},{"type":"button","label":"Remind me at 6:30 for the 07:10","action":"send"}]}`,
       parameters: Type.Object({ spec: Type.Record(Type.String(), Type.Unknown(), { description: "The root component" }) }, { additionalProperties: false }), replay: "unsafe",
       async execute(input, api) { return result(async () => {
         const conversationId = String(api.conversationId);

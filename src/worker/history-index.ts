@@ -24,6 +24,7 @@ const RERANK_CANDIDATES = 30;
 const FTS_TABLE = "CREATE VIRTUAL TABLE IF NOT EXISTS umpi_history_fts USING fts5(id UNINDEXED, text, tokenize='porter unicode61 remove_diacritics 2')";
 const CANDIDATES = 40;
 const EMBED_BATCH = 32;
+const EMBED_WAIT_MS = 60_000, EMBED_MAX_WAIT_MS = 3_600_000;
 
 /** int8 per dimension, stored as base64 text: 256 dimensions are 344 characters. */
 function quantize(vector: number[]): string {
@@ -60,12 +61,15 @@ export class HistoryIndex {
       });
     } else if (!existing) db.all(FTS_TABLE);
   }
-  /** Adds or replaces passages; a changed passage is embedded again. */
+  /** Adds or replaces passages; a changed passage is embedded again. A passage whose text is unchanged keeps its vector, and takes a new time. */
   put(passages: HistoryPassage[]): void {
     this.db.transaction(() => {
       for (const passage of passages) {
-        const old = this.db.all<{ text: string }>("SELECT text FROM umpi_history WHERE id=?", passage.id)[0];
-        if (old?.text === passage.text) continue;
+        const old = this.db.all<{ text: string; at: number; period: string }>("SELECT text, at, period FROM umpi_history WHERE id=?", passage.id)[0];
+        if (old?.text === passage.text) {
+          if (old.at !== passage.at || old.period !== passage.period) this.db.all("UPDATE umpi_history SET at=?, period=? WHERE id=?", passage.at, passage.period, passage.id);
+          continue;
+        }
         this.db.all("INSERT INTO umpi_history VALUES (?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET source=excluded.source,period=excluded.period,at=excluded.at,text=excluded.text,vec=NULL",
           passage.id, passage.source, passage.period, passage.at, passage.text);
         this.db.all("DELETE FROM umpi_history_fts WHERE id=?", passage.id);
@@ -100,16 +104,34 @@ export class HistoryIndex {
     });
   }
   unembedded(): number { return this.db.all<{ n: number }>("SELECT count(*) AS n FROM umpi_history WHERE vec IS NULL")[0]?.n ?? 0; }
+  /** Embed calls that failed in a row in this instance; each doubles the wait before the next try. */
+  private embedFailures = 0;
+  private lastEmbedAt = 0;
+  /**
+   * When `embedPending` should run next: a minute after the last batch, later after failed calls (doubling up to an
+   * hour), and not before the next month while the decision budget is used. Undefined when nothing waits.
+   */
+  nextEmbedDue(now = Date.now()): number | undefined {
+    if (!this.decisions?.available() || this.unembedded() === 0) return undefined;
+    if (this.decisions.budgetUsed()) return this.decisions.budgetResetsAt();
+    const wait = Math.min(EMBED_WAIT_MS * 2 ** this.embedFailures, EMBED_MAX_WAIT_MS);
+    return Math.max(now, this.lastEmbedAt + wait);
+  }
   /** Embeds waiting passages in batches; returns how many were embedded. Unavailable models leave them for later. */
   async embedPending(maxBatches = 4): Promise<number> {
-    if (!this.decisions?.available()) return 0;
+    if (!this.decisions?.available() || this.decisions.budgetUsed()) return 0;
     let done = 0;
     for (let batch = 0; batch < maxBatches; batch++) {
       const rows = this.db.all<{ id: string; text: string }>("SELECT id, text FROM umpi_history WHERE vec IS NULL ORDER BY at DESC LIMIT ?", EMBED_BATCH);
       if (!rows.length) break;
       let vectors: number[][];
-      try { vectors = await this.decisions.embed("history", rows.map(row => row.text), "document"); }
-      catch (error) { if (error instanceof DecisionUnavailable) break; throw error; }
+      this.lastEmbedAt = Date.now();
+      try { vectors = await this.decisions.embed("history", rows.map(row => row.text), "document"); this.embedFailures = 0; }
+      catch (error) {
+        if (!(error instanceof DecisionUnavailable)) throw error;
+        this.embedFailures = Math.min(this.embedFailures + 1, 6);
+        break;
+      }
       this.db.transaction(() => rows.forEach((row, index) => this.db.all("UPDATE umpi_history SET vec=? WHERE id=? AND vec IS NULL", quantize(vectors[index]!), row.id)));
       done += rows.length;
     }

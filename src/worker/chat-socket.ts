@@ -1,9 +1,9 @@
 import { LifecycleCapability } from "agents/lifecycle";
 import { isChatSocketUpgrade } from "./transport.js";
 import { StateError } from "./store.js";
+import { CHAT_SOCKET_TAG, chatAttachment, closeDeviceSockets, sendToActive, type ChatAttachment } from "./chat-socket-fanout.js";
 
-export const CHAT_SOCKET_TAG = "umpi-chat";
-interface ChatAttachment { kind: typeof CHAT_SOCKET_TAG; deviceId: string }
+export { CHAT_SOCKET_TAG };
 
 /**
  * A paired phone's live view of the shared conversation. The socket carries {"type":"chat","latest":N} when the
@@ -15,12 +15,7 @@ export class ChatSocket extends LifecycleCapability {
   constructor(private readonly options: { authenticate(request: Request): Promise<string>; active(deviceId: string): boolean; latest(): number }) { super("umpi-chat-socket"); }
 
   private sockets(): WebSocket[] { return [...this.lifecycle.sockets.get(CHAT_SOCKET_TAG)]; }
-  private attachment(socket: WebSocket): ChatAttachment | undefined {
-    try {
-      const value = socket.deserializeAttachment() as ChatAttachment | null;
-      return value?.kind === CHAT_SOCKET_TAG ? value : undefined;
-    } catch { return undefined; }
-  }
+  private attachment(socket: WebSocket): ChatAttachment | undefined { return chatAttachment(socket); }
   async onWebSocketUpgrade({ request }: { request: Request }): Promise<Response | undefined> {
     if (!isChatSocketUpgrade(request)) return undefined;
     let deviceId: string;
@@ -40,28 +35,14 @@ export class ChatSocket extends LifecycleCapability {
     return true;
   }
   onWebSocketError(socket: WebSocket): boolean { return this.onWebSocketClose(socket); }
-  /** Tells every open app the conversation's newest position. */
-  changed(latest: number): number {
-    let sent = 0;
-    for (const socket of this.sockets()) {
-      const attachment = this.attachment(socket);
-      if (!attachment) continue;
-      // A revoked device's socket is closed, not told.
-      if (!this.options.active(attachment.deviceId)) { try { socket.close(1008, "revoked"); } catch { /* Already closed. */ } continue; }
-      try { socket.send(JSON.stringify({ type: "chat", latest })); sent++; } catch { /* The app reconnects and reads. */ }
-    }
-    return sent;
-  }
-  /** Sends a spoken reply's frame to every open app; each app speaks only the replies to its own messages. */
-  broadcast(frame: object): number {
-    const text = JSON.stringify(frame);
-    let sent = 0;
-    for (const socket of this.sockets()) {
-      const attachment = this.attachment(socket);
-      if (!attachment || !this.options.active(attachment.deviceId)) continue;
-      try { socket.send(text); sent++; } catch { /* The app falls back to the finished reply in the chat. */ }
-    }
-    return sent;
-  }
+  /** Tells every open app the conversation's newest position. A revoked device's socket is closed, not told. */
+  changed(latest: number): number { return sendToActive(this.sockets(), this.options.active, JSON.stringify({ type: "chat", latest })); }
+  /**
+   * Sends a spoken reply's frame to every open app; each app speaks only the replies to its own messages. A revoked
+   * device's socket is closed here too, not only when the chat changes. A failed send leaves the app the finished reply.
+   */
+  broadcast(frame: object): number { return sendToActive(this.sockets(), this.options.active, JSON.stringify(frame)); }
+  /** Closes every open socket of one device, such as when it signs out. Returns how many were closed. */
+  closeDevice(deviceId: string, reason = "signed out"): number { return closeDeviceSockets(this.sockets(), deviceId, reason); }
   count(): number { return this.sockets().length; }
 }

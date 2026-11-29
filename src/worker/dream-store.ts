@@ -110,6 +110,8 @@ export interface Night {
   ownerLines?: number;
   /** What the commit refused because no owner line of the day grounds it: instruction texts and lesson edits, shortened. */
   dropped?: { instructions: string[]; lessons: string[] };
+  /** Grounded lesson edits the commit could not apply, such as an unknown lesson id or a full playbook, with the reason. */
+  refusedLessons?: { edit: string; reason: string }[];
 }
 export interface Digest { id: string; level: "day" | "week" | "month" | "year"; period: string; text: string; data: DayDigest | null; updatedAt: string }
 /**
@@ -126,6 +128,12 @@ export interface Lesson {
 }
 
 const iso = (now: number) => new Date(now).toISOString();
+/**
+ * The version of what `backfillIndex` puts in the history index. It is stored once the backfill ran, so a Durable
+ * Object that wakes again does not rewrite every digest. Raise it when the indexed form of a digest changes.
+ * 2: day digests and notes carry a time inside their own day.
+ */
+const INDEX_VERSION = 2;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 function texts(value: unknown, max: number, each: number, label: string): string[] {
   if (value === undefined) return [];
@@ -138,7 +146,8 @@ function texts(value: unknown, max: number, each: number, label: string): string
 // text other people wrote (mail, web pages, files, task results). So code accepts them only as quotes of the owner.
 //
 // The rule: after normalization, the words of the quote are one contiguous run of the words of one single owner
-// message, and at least MIN_QUOTE_WORDS long unless the quote is that whole message. Normalization is Unicode NFKC,
+// message, and at least MIN_QUOTE_WORDS long, even when the quote is that whole message: a reply such as "ok" or
+// "yes do it" is the owner's, but it says nothing a standing rule or a lesson could rest on. Normalization is Unicode NFKC,
 // lower case, apostrophes removed, a split at everything that is not a letter, mark, or digit (so case, punctuation,
 // quotation marks, and whitespace do not matter), and a short list of filler words left out on both sides.
 //
@@ -160,8 +169,8 @@ export function quoteWords(text: string): string[] {
 /** True when `text` quotes one of the owner lines, given as their `quoteWords`. */
 export function quotesOwner(text: string, ownerLines: string[][]): boolean {
   const words = quoteWords(text), run = ` ${words.join(" ")} `;
-  if (!words.length) return false;
-  return ownerLines.some(line => line.length === words.length ? line.join(" ") === words.join(" ") : words.length >= MIN_QUOTE_WORDS && ` ${line.join(" ")} `.includes(run));
+  if (words.length < MIN_QUOTE_WORDS) return false;
+  return ownerLines.some(line => ` ${line.join(" ")} `.includes(run));
 }
 /**
  * True when lesson evidence quotes the owner: one of its spans in double quotation marks is a quote of an owner line,
@@ -210,6 +219,7 @@ export class DreamStore {
       "CREATE TABLE IF NOT EXISTS umpi_dream_parts (day TEXT NOT NULL, part INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (day, part))",
       // One row for each month ("2026-11") with its tally, and one row "last" for the last run.
       "CREATE TABLE IF NOT EXISTS umpi_dream_recheck (id TEXT PRIMARY KEY, data TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS umpi_dream_index_version (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL)",
     ]) this.db.all(sql);
     this.db.all("INSERT OR IGNORE INTO umpi_dream_settings VALUES (1,?)", JSON.stringify({ version: 1, enabled: false, time: DREAM_DEFAULT_TIME } satisfies DreamSettings));
   }
@@ -311,15 +321,26 @@ export class DreamStore {
 
   // Digests ------------------------------------------------------------------------------------------------------
   digest(id: string): Digest | undefined { return this.rows<Digest>("SELECT data FROM umpi_digests WHERE id=?", id)[0]; }
+  /**
+   * The time a digest's passages carry in the history index. A day digest is written the night after its day, so its
+   * write time falls on the next day; it carries the last instant of its own day instead, so a search from a day to
+   * that day finds it. Other levels keep their write time.
+   */
+  private indexedAt(digest: Digest): number {
+    if (digest.level !== "day") return Date.parse(digest.updatedAt);
+    const bounds = planningDayBounds(digest.period, this.timezone);
+    return Math.min(Date.parse(digest.updatedAt), Date.parse(bounds.end) - 1);
+  }
   private saveDigest(digest: Digest): void {
     const search = `${digest.text}\n${JSON.stringify(digest.data ?? {})}`.toLowerCase();
     this.db.all("INSERT INTO umpi_digests VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET search=excluded.search,data=excluded.data", digest.id, digest.level, digest.period, search, JSON.stringify(digest));
     const extra = digest.data ? [...digest.data.decisions.map(text => `Decision: ${text}`), ...digest.data.openLoops.map(loop => `Open: ${loop.text}`)].join("\n") : "";
-    this.index?.put([{ id: digest.id, source: "digest", period: digest.period, at: Date.parse(digest.updatedAt), text: `${digest.level} ${digest.period}: ${digest.text}${extra ? `\n${extra}` : ""}` }]);
+    const at = this.indexedAt(digest);
+    this.index?.put([{ id: digest.id, source: "digest", period: digest.period, at, text: `${digest.level} ${digest.period}: ${digest.text}${extra ? `\n${extra}` : ""}` }]);
     if (digest.level === "day" && this.index) {
       // Each note is searchable on its own, in passages small enough for the reranker; a rewritten day replaces them.
       const passages = (digest.data?.notes ?? []).flatMap((note, index) => notePassages(note.text).map((text, part) =>
-        ({ id: `note:${digest.period}:${index}:${part}`, source: "digest" as const, period: digest.period, at: Date.parse(digest.updatedAt), text: `Note ${digest.period}, ${note.title}${part ? " (continued)" : ""}: ${text}` })));
+        ({ id: `note:${digest.period}:${index}:${part}`, source: "digest" as const, period: digest.period, at, text: `Note ${digest.period}, ${note.title}${part ? " (continued)" : ""}: ${text}` })));
       this.index.removeExcept(`note:${digest.period}:`, passages.map(passage => passage.id));
       this.index.put(passages);
     }
@@ -327,10 +348,29 @@ export class DreamStore {
   dayDigests(from: string, to: string): Digest[] {
     return this.rows<Digest>("SELECT data FROM umpi_digests WHERE level='day' AND period>=? AND period<=? ORDER BY period", from, to);
   }
-  /** Puts digests written before the index existed into it; unchanged passages are skipped. */
-  backfillIndex(): void {
-    if (!this.index) return;
-    for (const digest of this.rows<Digest>("SELECT data FROM umpi_digests")) this.saveDigest(digest);
+  /**
+   * Puts digests written before the index existed, or before its current form, into it; unchanged passages are
+   * skipped. It runs once for each `INDEX_VERSION`: the version is stored with the last write, so a later start of
+   * the Durable Object reads one row and does nothing else.
+   */
+  backfillIndex(): boolean {
+    if (!this.index) return false;
+    const stored = this.db.all<{ version: number }>("SELECT version FROM umpi_dream_index_version WHERE id=1")[0]?.version ?? 0;
+    if (stored >= INDEX_VERSION) return false;
+    this.db.transaction(() => {
+      for (const digest of this.rows<Digest>("SELECT data FROM umpi_digests")) this.saveDigest(digest);
+      this.db.all("INSERT INTO umpi_dream_index_version VALUES (1,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version", INDEX_VERSION);
+    });
+    return true;
+  }
+  /**
+   * The standing instructions in effect before `day`: those of the newest day digest in the seven days before it. Each
+   * night copies the ones that still apply and drops those the owner withdrew, so only the newest list is current;
+   * an older digest can still hold one the owner withdrew since.
+   */
+  standingBefore(day: string): string[] {
+    const latest = this.dayDigests(shiftPlanningDay(day, -7), shiftPlanningDay(day, -1)).filter(digest => digest.data).at(-1);
+    return latest?.data?.standingInstructions ?? [];
   }
   monthDigests(year: string): { month: string; summary: string }[] {
     return this.rows<Digest>("SELECT data FROM umpi_digests WHERE level='month' AND period LIKE ? ORDER BY period", `${year}-%`).map(digest => ({ month: digest.period, summary: digest.text }));
@@ -474,10 +514,10 @@ export class DreamStore {
     return this.db.transaction(() => {
       const { run, night } = this.forSession(sessionId, now);
       if (night.status !== "requested") return night;
-      // A standing instruction is kept only when it was already accepted (the last seven digests and any earlier
-      // digest of this day) or it quotes an owner line of the day. Anything else is dropped, not rewritten.
-      const ownerLines = this.ownerLines(night.day), dropped = { instructions: [] as string[], lessons: [] as string[] };
-      const accepted = new Map(this.dayDigests(shiftPlanningDay(night.day, -7), night.day).flatMap(old => old.data?.standingInstructions ?? []).map(text => [quoteWords(text).join(" "), text]));
+      // A standing instruction is kept only when it was already accepted (the newest digest before this day, and any
+      // earlier digest of this day) or it quotes an owner line of the day. Anything else is dropped, not rewritten.
+      const ownerLines = this.ownerLines(night.day), dropped = { instructions: [] as string[], lessons: [] as string[] }, refusedLessons: { edit: string; reason: string }[] = [];
+      const accepted = new Map([...this.standingBefore(night.day), ...this.digest(`day:${night.day}`)?.data?.standingInstructions ?? []].map(text => [quoteWords(text).join(" "), text]));
       digest.standingInstructions = [...new Set(digest.standingInstructions.flatMap(text => {
         const key = quoteWords(text).join(" "), carried = key ? accepted.get(key) : undefined;
         if (carried !== undefined) return [carried];
@@ -495,25 +535,31 @@ export class DreamStore {
       const drafted = drafts.filter(draft => draft.text && this.saveDraft(draft.mailId, draft.text, now)).length;
       let applied = 0;
       for (const edit of edits) {
+        let described = "lesson edit";
         try {
           // The night's lesson edits need evidence in the owner's words; the owner's own revert does not pass here.
           const { op, id, text, evidence } = record(edit);
-          if (typeof evidence !== "string" || !evidenceQuotesOwner(evidence, ownerLines)) { dropped.lessons.push([op, id, text].filter(item => typeof item === "string").join(" ").slice(0, 160)); continue; }
+          described = [op, id, text].filter(item => typeof item === "string").join(" ").slice(0, 160) || described;
+          if (typeof evidence !== "string" || !evidenceQuotesOwner(evidence, ownerLines)) { dropped.lessons.push(described); continue; }
           this.editLesson(edit, "dream", now); applied++;
-        } catch (error) { if (!(error instanceof InputError)) throw error; }
+        } catch (error) {
+          // A grounded edit that does not fit (an unknown id, a full playbook) is reported, not lost without notice.
+          if (!(error instanceof InputError)) throw error;
+          refusedLessons.push({ edit: described, reason: error.message.slice(0, 200) });
+        }
       }
       this.db.all("DELETE FROM umpi_digests WHERE level='day' AND period < ?", shiftPlanningDay(night.day, -DIGEST_DAYS_KEPT));
       this.index?.pruneDays(shiftPlanningDay(night.day, -DIGEST_DAYS_KEPT));
       this.db.all("DELETE FROM umpi_dream_nights WHERE day < ?", shiftPlanningDay(night.day, -NIGHT_DAYS_KEPT));
       return this.saveNight({ ...night, version: night.version + 1, status: "committed", runId: run.id, committedAt: updatedAt, probes, overnight, lessonEdits: applied, drafts: drafted,
-        ownerLines: ownerLines.length, ...(dropped.instructions.length || dropped.lessons.length ? { dropped } : {}) });
+        ownerLines: ownerLines.length, ...(dropped.instructions.length || dropped.lessons.length ? { dropped } : {}), ...(refusedLessons.length ? { refusedLessons } : {}) });
     });
   }
   finishInput(sessionId: string, original: unknown, now = Date.now()): Record<string, unknown> {
     const { run, night } = this.forSession(sessionId, now);
     if (night.status === "requested" || night.runId !== run.id) throw new StateError(409, "Commit the nightly result before finishing this review");
-    const ungrounded = (night.dropped?.instructions.length ?? 0) + (night.dropped?.lessons.length ?? 0);
-    return { ...record(original), outcome: "advanced", note: `Closed ${night.day}: digest written, ${night.probes.length} probe(s), ${night.lessonEdits} lesson edit(s)${ungrounded ? `, ${ungrounded} item(s) dropped because they did not quote the owner` : ""}.`,
+    const ungrounded = (night.dropped?.instructions.length ?? 0) + (night.dropped?.lessons.length ?? 0), refused = night.refusedLessons?.length ?? 0;
+    return { ...record(original), outcome: "advanced", note: `Closed ${night.day}: digest written, ${night.probes.length} probe(s), ${night.lessonEdits} lesson edit(s)${ungrounded ? `, ${ungrounded} item(s) dropped because they did not quote the owner` : ""}${refused ? `, ${refused} lesson edit(s) refused: ${night.refusedLessons!.map(item => item.reason).join("; ").slice(0, 300)}` : ""}.`,
       nextReviewAt: null, nextAction: "Wait for the next night.", blocker: null, notification: undefined };
   }
 
@@ -593,7 +639,9 @@ export class DreamStore {
   anchoredSummary(day: string, repairs: Probe[] = []): string {
     const week = this.dayDigests(shiftPlanningDay(day, -6), day), today = week.at(-1);
     if (!today?.data || today.period !== day) throw new StateError(409, "The day digest is missing");
-    const instructions = [...new Set(week.flatMap(digest => digest.data?.standingInstructions ?? []))].slice(-40);
+    // The day's digest holds every instruction still in effect: the night carried the ones that apply and dropped
+    // those the owner withdrew, so the older digests of the week are not read for them.
+    const instructions = [...new Set(today.data.standingInstructions)].slice(-40);
     const loops = today.data.openLoops;
     const earlier = week.slice(0, -1).map(digest => `- ${digest.period}: ${digest.text.replace(/\s+/g, " ").slice(0, 400)}`);
     const weekSummary = this.digest(`week:${weekOf(day)}`)?.text;
@@ -614,7 +662,7 @@ export class DreamStore {
     const counts = this.db.all<{ level: string; n: number }>("SELECT level, count(*) AS n FROM umpi_digests GROUP BY level");
     return { settings, nextAt: this.nextDue(now) === undefined ? null : iso(this.nextDue(now)!),
       lastNight: last ? { day: last.day, status: last.status, manual: last.manual, committedAt: last.committedAt, probes: last.probes.length, lessonEdits: last.lessonEdits, drafts: last.drafts ?? 0,
-        ownerLines: last.ownerLines ?? null, ungrounded: { instructions: last.dropped?.instructions.length ?? 0, lessons: last.dropped?.lessons.length ?? 0 }, compaction: last.compaction } : null,
+        ownerLines: last.ownerLines ?? null, ungrounded: { instructions: last.dropped?.instructions.length ?? 0, lessons: last.dropped?.lessons.length ?? 0 }, refusedLessons: last.refusedLessons?.length ?? 0, compaction: last.compaction } : null,
       digests: Object.fromEntries(counts.map(row => [row.level, row.n])), lessons: this.lessons().length, history: this.index?.status() ?? null, recheck: this.recheckStatus() };
   }
 }

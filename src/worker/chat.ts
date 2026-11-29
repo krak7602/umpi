@@ -42,6 +42,49 @@ export function chatButtons(markup: TelegramMarkup | undefined): ChatButton[][] 
   return buttons?.length ? buttons : undefined;
 }
 
+/** RFC 3492 Punycode decoding of one label's part after "xn--". */
+function decodePunycode(input: string): string {
+  const base = 36, tMin = 1, tMax = 26;
+  const adapt = (delta: number, points: number, first: boolean) => {
+    delta = first ? Math.floor(delta / 700) : delta >> 1;
+    delta += Math.floor(delta / points);
+    let k = 0;
+    for (; delta > ((base - tMin) * tMax) >> 1; k += base) delta = Math.floor(delta / (base - tMin));
+    return k + Math.floor((base - tMin + 1) * delta / (delta + 38));
+  };
+  const basic = input.lastIndexOf("-"), output: number[] = [];
+  for (let index = 0; index < Math.max(basic, 0); index++) output.push(input.charCodeAt(index));
+  let n = 128, i = 0, bias = 72;
+  for (let index = basic < 0 ? 0 : basic + 1; index < input.length;) {
+    const old = i;
+    for (let w = 1, k = base; ; k += base) {
+      if (index >= input.length) throw new InputError("Invalid punycode");
+      const code = input.charCodeAt(index++);
+      const digit = code >= 48 && code <= 57 ? code - 22 : code >= 65 && code <= 90 ? code - 65 : code >= 97 && code <= 122 ? code - 97 : base;
+      if (digit >= base) throw new InputError("Invalid punycode");
+      i += digit * w;
+      const t = k <= bias ? tMin : k >= bias + tMax ? tMax : k - bias;
+      if (digit < t) break;
+      w *= base - t;
+    }
+    bias = adapt(i - old, output.length + 1, old === 0);
+    n += Math.floor(i / (output.length + 1)); i %= output.length + 1;
+    if (n > 0x10ffff) throw new InputError("Invalid punycode");
+    output.splice(i++, 0, n);
+  }
+  return String.fromCodePoint(...output);
+}
+/**
+ * The ways a host name can stand in what the owner typed: as the URL parser writes it (labels in Punycode, "xn--…")
+ * and, for an international name, in Unicode, as the owner would type it.
+ */
+export function hostnameForms(hostname: string): string[] {
+  const lower = hostname.toLowerCase();
+  if (!/(^|\.)xn--/.test(lower)) return [lower];
+  try { return [lower, lower.split(".").map(label => label.startsWith("xn--") ? decodePunycode(label.slice(4)) : label).join(".").toLowerCase()]; }
+  catch { return [lower]; }
+}
+
 export class ChatLog {
   /** Telegram is turned off: the app notifies for everything, whatever the setting says. */
   telegramOff = false;
@@ -136,7 +179,8 @@ export class ChatLog {
   }
   /** A test alert for the app only, never Telegram, so the owner can see push work before switching to it. */
   testAlert(): ChatEntry {
-    const entry = this.add({ id: `umpi:test-alert:${this.now()}`, role: "umpi", surface: "app", kind: "message", text: "Test alert from Umpi. If this arrived as a notification, alerts in this app work." })!;
+    // Two tests in the same millisecond are two entries, so the time alone is not the identity.
+    const entry = this.add({ id: `umpi:test-alert:${this.now()}:${crypto.randomUUID()}`, role: "umpi", surface: "app", kind: "message", text: "Test alert from Umpi. If this arrived as a notification, alerts in this app work." })!;
     this.queuePush(entry.id);
     return entry;
   }
@@ -158,14 +202,15 @@ export class ChatLog {
   changed: ((latest: number) => void) | undefined;
 
   /**
-   * The texts of the owner's own messages that hold `needle`, newest first, for checks of what the owner wrote (such
-   * as a link). The query only narrows the rows; the role is checked on each entry, so a message Umpi sent that holds
-   * the same words never counts.
+   * The texts of the owner's own messages that hold one of `needles`, newest first, for checks of what the owner wrote
+   * (such as a link). The role is part of the query, so Umpi's own messages that hold the same words do not use up
+   * the limit; it is checked again on each entry, so a message Umpi sent never counts.
    */
-  ownerTexts(needle: string, limit = 50): string[] {
-    if (!needle) return [];
-    return this.db.all<{ data: string }>("SELECT data FROM umpi_chat WHERE instr(lower(data), ?)>0 ORDER BY seq DESC LIMIT ?", needle.toLowerCase(), limit * 4)
-      .map(row => JSON.parse(row.data) as NewEntry).filter(entry => entry.role === "owner").slice(0, limit).map(entry => entry.text);
+  ownerTexts(needles: string | readonly string[], limit = 50): string[] {
+    const wanted = [...new Set((typeof needles === "string" ? [needles] : needles).filter(Boolean).map(needle => needle.toLowerCase()))].slice(0, 4);
+    if (!wanted.length) return [];
+    return this.db.all<{ data: string }>(`SELECT data FROM umpi_chat WHERE json_extract(data,'$.role')='owner' AND (${wanted.map(() => "instr(lower(data), ?)>0").join(" OR ")}) ORDER BY seq DESC LIMIT ?`, ...wanted, limit)
+      .map(row => JSON.parse(row.data) as NewEntry).filter(entry => entry.role === "owner").map(entry => entry.text);
   }
 
   /** The entry for a message Umpi sent, by its group (the chat ID is `umpi:<group>`). */

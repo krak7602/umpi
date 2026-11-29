@@ -319,7 +319,9 @@ export class CompanionStore {
       // Store.admit owns the existing free-text semantics, model input, and atomic choice transition.
       // Slash commands must not be interpreted as approval or evade consuming the chosen question.
       if (answer.trimStart().startsWith("/")) throw new InputError("A choice answer must be ordinary text, not a command");
-      const operation = this.owner.admit(`device-choice:${companionHash(JSON.stringify([deviceId, id]))}`, answer, choice.channel, choice.sessionId);
+      // Answered in the app, so the reply stays in the app. A control-channel question has no app surface.
+      const operation = this.owner.admit(`device-choice:${companionHash(JSON.stringify([deviceId, id]))}`, answer, choice.channel, choice.sessionId,
+        choice.channel === "telegram" ? { kind: "app-text" } : undefined);
       this.db.all("INSERT INTO umpi_companion_choice_answers VALUES (?,?,?)", id, answer, operation.id);
       return operation;
     });

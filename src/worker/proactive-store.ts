@@ -417,14 +417,12 @@ export class ProactiveStore {
         const reason = op?.status === "failed" && op.error ? `Model turn failed: ${op.error.replace(/ Any already-created.*$/s, "").slice(0, 300)}` : "Turn ended without a structured proactive review";
         if (this.retry(run, "failed", reason, now)) continue;
         this.invalidateRun(run, "failed", reason);
-        const wake = run.wakeupId ? this.wakeup(run.wakeupId) : undefined;
-        if (wake?.status === "running") this.writeWakeup({ ...wake, version: wake.version + 1, status: "cancelled" });
+        this.endRunningWake(run, "cancelled", now);
       } else if (!this.current(run, now)) {
         if (this.recoverInterrupted(run, now)) continue;
         if (Date.parse(run.expiresAt) <= now && this.retry(run, "expired", "Review is no longer current", now)) continue;
         this.invalidateRun(run, Date.parse(run.expiresAt) <= now ? "expired" : "superseded", "Review is no longer current");
-        const wake = run.wakeupId ? this.wakeup(run.wakeupId) : undefined;
-        if (wake?.status === "running") this.writeWakeup({ ...wake, version: wake.version + 1, status: "expired" });
+        this.endRunningWake(run, "expired", now);
       }
     }
     for (const wake of this.rows<Wakeup>("SELECT data FROM umpi_wakeups WHERE status='scheduled' AND expires<=?", now)) {
@@ -432,6 +430,18 @@ export class ProactiveStore {
       const valid = commitment && live(commitment) && commitment.version === wake.commitmentVersion;
       this.writeWakeup(valid && wake.repeatEveryMinutes !== null ? this.rearm(wake, now) : { ...wake, version: wake.version + 1, status: "expired" });
     }
+  }
+  /**
+   * The running wake of a run that ended without its review. A one-time wake ends with `status`. A recurring wake of a
+   * commitment that is still live and unchanged keeps its rhythm: it is set for its next occurrence, so one failed or
+   * late turn does not stop it for good.
+   */
+  private endRunningWake(run: ProactiveRun, status: "cancelled" | "expired", now: number): void {
+    const wake = run.wakeupId ? this.wakeup(run.wakeupId) : undefined;
+    if (wake?.status !== "running") return;
+    const commitment = this.commitment(wake.commitmentId);
+    const current = commitment && live(commitment) && commitment.version === wake.commitmentVersion;
+    this.writeWakeup(current && wake.repeatEveryMinutes !== null ? this.rearm(wake, now) : { ...wake, version: wake.version + 1, status });
   }
   private inflight(): boolean { return this.owner.pendingOperations().some(op => this.owner.isBackgroundSession(op.sessionId)); }
   drive(now: number, foregroundBusy: boolean, sessions: Partial<Record<Channel, string>>): void {

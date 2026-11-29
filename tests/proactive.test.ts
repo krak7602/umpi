@@ -141,8 +141,35 @@ test("a failed or unstructured proactive turn cannot repeat every heartbeat or r
   f.proactive.scheduleWakeup(wake("repeat", "commitment-1", BASE + 60_000, BASE + 60 * 60_000, 15));
   f.time(BASE + 60_000); f.drive(); const run = f.proactive.runForSession(sessions.control)!;
   f.owner.settle(run.operationId, "Provider failure", true); f.drive();
-  assert.equal(f.proactive.run(run.id)?.status, "failed"); assert.equal(f.proactive.wakeup("repeat")?.status, "cancelled");
+  // The failed occurrence is not run again; the recurrence keeps its rhythm at the next occurrence.
+  assert.equal(f.proactive.run(run.id)?.status, "failed"); assert.equal(f.proactive.wakeup("repeat")?.status, "scheduled");
+  assert.equal(f.proactive.wakeup("repeat")?.dueAt, at(BASE + 16 * 60_000)); assert.equal(f.proactive.status().runs.length, 1);
   f.time(BASE + 10 * HEARTBEAT_MS); f.drive(); assert.equal(f.proactive.status().runs.length, 1); assert.equal(f.owner.deliveries().length, 0);
+});
+
+test("a recurring wakeup whose turn failed or ran out of time is set for its next occurrence, not ended", t => {
+  const f = fixture(t); f.enable(); f.proactive.createCommitment(responsibility("commitment-1", at(BASE + 1)), "control", "foreground-control");
+  f.proactive.scheduleWakeup(wake("repeat", "commitment-1", BASE + 60_000, BASE + 10 * 60_000, 30));
+  f.time(BASE + 60_000); f.drive(); const failed = f.proactive.runForSession(sessions.control)!;
+  f.owner.settle(failed.operationId, "Provider failure", true); f.drive();
+  assert.equal(f.proactive.wakeup("repeat")?.status, "scheduled");
+  assert.equal(f.proactive.wakeup("repeat")?.dueAt, at(BASE + 31 * 60_000));
+  // The next occurrence runs.
+  f.time(BASE + 31 * 60_000); f.drive(); const late = f.proactive.runForSession(sessions.control)!;
+  assert.notEqual(late.id, failed.id);
+  // This turn runs past its review window: the run expires, and the recurrence still continues.
+  f.time(Date.parse(late.expiresAt) + 1); f.drive();
+  assert.equal(f.proactive.run(late.id)?.status, "expired");
+  const next = f.proactive.wakeup("repeat")!;
+  assert.equal(next.status, "scheduled"); assert.ok(Date.parse(next.dueAt) > Date.now(), "the next occurrence is in the future");
+});
+
+test("a one-time wakeup still ends with its failed turn", t => {
+  const f = fixture(t); f.enable(); f.proactive.createCommitment(responsibility("commitment-1", at(BASE + 1)), "control", "foreground-control");
+  f.proactive.scheduleWakeup(wake("once", "commitment-1", BASE + 60_000, BASE + 10 * 60_000));
+  f.time(BASE + 60_000); f.drive(); const run = f.proactive.runForSession(sessions.control)!;
+  f.owner.settle(run.operationId, "Provider failure", true); f.drive();
+  assert.equal(f.proactive.wakeup("once")?.status, "cancelled");
 });
 
 test("an explicit deferred review is admitted only at a heartbeat and report silence is durable", t => {

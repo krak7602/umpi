@@ -10,6 +10,10 @@
 // Output is one line per hit as `path:line: category: message`. The matched text is never printed in full, and a
 // deny-list hit never prints any of it. Exit code 1 means that there is at least one hit.
 //
+// The check fails closed. Exit code 2 means that it could not check what it was asked to: a git command failed, the
+// index could not be read, `--all` found no file, or a listed file could not be read at all. A check that saw
+// nothing is never reported as clean.
+//
 // Private deny-list: `.publishable-deny.local` in the repository root, ignored by git. One regular expression
 // per line, matched without regard to case. Blank lines and lines that start with `#` are skipped. Put names,
 // handles, and private domains there. A deny-list hit cannot be allowed with a marker; change the pattern instead.
@@ -24,7 +28,7 @@
 //
 // The script is TypeScript that Node 24 runs directly. It uses erasable syntax only and has no dependencies.
 
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -129,6 +133,8 @@ function isReportableEmail(value: string, before: string): boolean {
 }
 
 const PRIVATE_KEY_HEADER = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
+/** RFC 1421 headers of an encrypted traditional PEM key, written between the BEGIN line and the key material. */
+const PEM_HEADER = /^(?:Proc-Type|DEK-Info|Comment):/i;
 
 function allowed(lines: readonly string[], index: number): boolean {
   return /publishable-ok(?!-next-line)/.test(lines[index]!) || (index > 0 && /publishable-ok-next-line/.test(lines[index - 1]!));
@@ -140,12 +146,19 @@ export function scanText(text: string): Finding[] {
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
     if (line.length < 8 || allowed(lines, index)) continue;
-    // A key header counts only when key material follows it; a header alone is a parser or a description.
+    // A key header counts only when key material follows it; a header alone is a parser or a description. An
+    // encrypted traditional key puts `Proc-Type` and `DEK-Info` lines and a blank line before its material, in the
+    // file or in one string with `\n` escapes; those lines are skipped, and they mark a key block on their own.
     const header = PRIVATE_KEY_HEADER.exec(line);
     if (header) {
-      const after = `${line.slice(header.index + header[0].length)}\n${lines[index + 1] ?? ""}`.replace(/\\[nr]|[\s"'`+]/g, "");
+      const following = [line.slice(header.index + header[0].length), ...lines.slice(index + 1, index + 6)].join("\n").split(/\\n|\r?\n/);
+      const pemHeaders = following.map((part) => part.replace(/^[\s"'`+]+/, "")).filter((part) => PEM_HEADER.test(part));
+      const after = following.map((part) => part.replace(/^[\s"'`+]+/, "")).filter((part) => !PEM_HEADER.test(part)).join("").replace(/\\r|[\s"'`+]/g, "");
       const material = /^[A-Za-z0-9+/=]{40,}/.exec(after);
       if (material && !looksInvented(material[0])) findings.push({ line: index + 1, category: "private-key", message: "private key block with key material", value: material[0] });
+      else if (pemHeaders.some((part) => /^(?:Proc-Type:\s*4,\s*ENCRYPTED|DEK-Info:\s*[A-Z0-9-]+,[0-9A-F]{16,})/i.test(part))) {
+        findings.push({ line: index + 1, category: "private-key", message: "encrypted private key block (Proc-Type and DEK-Info headers)", value: pemHeaders.join(" ") });
+      }
     }
     for (const rule of RULES) {
       rule.pattern.lastIndex = 0;
@@ -193,13 +206,19 @@ export function mask(value: string): string {
 
 // ---- The check itself: git and the file system ----
 
-function git(root: string, args: string[], input?: string): Buffer | null {
-  try {
-    return execFileSync("git", ["-c", "core.quotepath=off", ...args], { cwd: root, input, stdio: ["pipe", "pipe", "ignore"], maxBuffer: 256 * 1024 * 1024 });
-  } catch { return null; }
+/** A git command that could not answer. The check stops with exit code 2 instead of treating no output as no hit. */
+export class CheckError extends Error {}
+
+/** Runs git and returns its output. Any exit status outside `ok` is a `CheckError`, never an empty answer. */
+function git(root: string, args: string[], input?: string, ok: readonly number[] = [0]): Buffer {
+  const result = spawnSync("git", ["-c", "core.quotepath=off", ...args], { cwd: root, input, stdio: ["pipe", "pipe", "ignore"], maxBuffer: 256 * 1024 * 1024 });
+  if (result.error || result.status === null || !ok.includes(result.status)) {
+    throw new CheckError(`git ${args[0]} failed${result.status === null ? "" : ` with exit status ${result.status}`}${result.error ? ` (${result.error.message})` : ""}`);
+  }
+  return result.stdout;
 }
 
-function nulList(buffer: Buffer | null): string[] { return (buffer?.toString("utf8") ?? "").split("\0").filter(Boolean); }
+function nulList(buffer: Buffer): string[] { return buffer.toString("utf8").split("\0").filter(Boolean); }
 
 function isText(content: Buffer): boolean { return !content.subarray(0, 8000).includes(0); }
 
@@ -220,14 +239,16 @@ function readStaged(root: string, paths: string[]): Map<string, Buffer> {
     const match = /^(\d+) ([0-9a-f]+) \d\t(.*)$/s.exec(record);
     if (match && match[1] !== "120000" && match[1] !== "160000") entries.push({ path: match[3]!, oid: match[2]! }); // Not a link, not a submodule.
   }
-  const output = entries.length === 0 ? null : git(root, ["cat-file", "--batch"], entries.map((entry) => entry.oid).join("\n") + "\n");
+  if (entries.length === 0) return contents;
+  const output = git(root, ["cat-file", "--batch"], entries.map((entry) => entry.oid).join("\n") + "\n");
   let offset = 0;
   for (const entry of entries) {
-    if (!output) break;
+    // An answer that cannot be read leaves the rest of the commit unchecked, so it stops the check.
     const end = output.indexOf(10, offset);
-    if (end < 0) break;
-    const size = Number(output.subarray(offset, end).toString("utf8").split(" ")[2]);
-    if (!Number.isFinite(size)) break;
+    if (end < 0) throw new CheckError(`git cat-file ended before ${entry.path}`);
+    const header = output.subarray(offset, end).toString("utf8").split(" ");
+    const size = Number(header[2]);
+    if (header[0] !== entry.oid || header[1] !== "blob" || !Number.isSafeInteger(size)) throw new CheckError(`git cat-file did not return the staged content of ${entry.path}`);
     if (size <= MAX_FILE_BYTES) contents.set(entry.path, output.subarray(end + 1, end + 1 + size));
     offset = end + 1 + size + 1;
   }
@@ -235,13 +256,25 @@ function readStaged(root: string, paths: string[]): Map<string, Buffer> {
 }
 
 export type Hit = { path: string; line: number; category: string; message: string };
-export type CheckResult = { hits: Hit[]; files: number; skipped: number; denyPatterns: number };
+/** `errors` is what the check could not do; when it is not empty, `hits` is not the whole answer. */
+export type CheckResult = { hits: Hit[]; files: number; skipped: number; denyPatterns: number; errors: string[] };
 
 export function checkPublishable(root: string, options: { all?: boolean; preview?: boolean } = {}): CheckResult {
-  const hits: Hit[] = [];
+  try { return check(root, options); }
+  catch (error) {
+    if (!(error instanceof CheckError)) throw error;
+    return { hits: [], files: 0, skipped: 0, denyPatterns: 0, errors: [error.message] };
+  }
+}
+
+function check(root: string, options: { all?: boolean; preview?: boolean }): CheckResult {
+  const hits: Hit[] = [], errors: string[] = [];
   const listed = nulList(options.all ? git(root, ["ls-files", "-co", "--exclude-standard", "-z"]) : git(root, ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]));
+  // A repository always has files: an empty list from `--all` means the check looked in the wrong place.
+  if (options.all && listed.length === 0) errors.push("git listed no file; nothing was checked");
   // A tracked or staged path that an ignore rule matches was added with force. Report it by name; do not open it.
-  const ignored = new Set(listed.length === 0 ? [] : nulList(git(root, ["check-ignore", "--no-index", "--stdin", "-z"], listed.join("\0"))));
+  // `check-ignore` exits with 1 when no path is ignored.
+  const ignored = new Set(listed.length === 0 ? [] : nulList(git(root, ["check-ignore", "--no-index", "--stdin", "-z"], listed.join("\0"), [0, 1])));
   const open = listed.filter((path) => {
     if (!isPrivatePath(path) && !ignored.has(path)) return true;
     hits.push({ path, line: 1, category: "private-file", message: "private or ignored file is in the commit set; it was not opened" });
@@ -259,11 +292,11 @@ export function checkPublishable(root: string, options: { all?: boolean; preview
   };
 
   const staged = options.all ? null : readStaged(root, open);
-  let files = 0, skipped = 0;
+  let files = 0, skipped = 0, unread = 0;
   for (const path of open) {
     for (const entry of deny) if (entry.pattern.test(path)) denied(path, 1, entry.line, "the file path");
     const content = staged ? staged.get(path) ?? null : readWorkingFile(root, path);
-    if (!content || !isText(content)) { skipped += 1; continue; }
+    if (!content || !isText(content)) { skipped += 1; if (!content) unread += 1; continue; }
     files += 1;
     const text = content.toString("utf8");
     for (const hit of scanDenyList(text, deny)) denied(path, hit.line, hit.patternLine, "the line");
@@ -271,16 +304,19 @@ export function checkPublishable(root: string, options: { all?: boolean; preview
     for (const finding of scanText(text)) hits.push({ path, line: finding.line, category: finding.category, message: options.preview ? `${finding.message} [${mask(finding.value)}]` : finding.message });
   }
 
+  // Files were listed and none could be read: the check saw nothing it was asked to check.
+  if (open.length > 0 && files === 0 && unread === open.length) errors.push(`none of the ${open.length} listed files could be read`);
+
   // A commit also publishes the author and committer identity.
   for (const role of ["AUTHOR", "COMMITTER"]) {
-    const identity = (git(root, ["var", `GIT_${role}_IDENT`])?.toString("utf8") ?? "").replace(/\s+\d+\s+[+-]\d{4}\s*$/, "");
+    const identity = git(root, ["var", `GIT_${role}_IDENT`]).toString("utf8").replace(/\s+\d+\s+[+-]\d{4}\s*$/, "");
     const where = `git ${role.toLowerCase()} identity`;
     for (const entry of deny) if (entry.pattern.test(identity)) denied(where, 0, entry.line, "the identity");
     for (const finding of scanText(identity)) if (finding.category === "email") hits.push({ path: where, line: 0, category: "email", message: finding.message });
   }
 
   hits.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-  return { hits, files, skipped, denyPatterns: deny.length };
+  return { hits, files, skipped, denyPatterns: deny.length, errors };
 }
 
 function main(argv: string[]): number {
@@ -290,11 +326,13 @@ function main(argv: string[]): number {
   const root = resolve(fileURLToPath(import.meta.url), "../..");
   const result = checkPublishable(root, { all, preview: argv.includes("--preview") });
   for (const hit of result.hits) console.log(`${hit.path}:${hit.line}: ${hit.category}: ${hit.message}`);
+  for (const error of result.errors) console.error(`check-publishable: error: ${error}`);
   const counts = new Map<string, number>();
   for (const hit of result.hits) counts.set(hit.category, (counts.get(hit.category) ?? 0) + 1);
   const byCategory = [...counts].sort((a, b) => b[1] - a[1]).map(([category, count]) => `${category} ${count}`).join(", ");
   const scope = all ? "tracked and unignored files" : "staged files";
   console.log(`check-publishable: ${result.files} ${scope} read, ${result.skipped} binary or large skipped, ${result.denyPatterns} deny-list pattern${result.denyPatterns === 1 ? "" : "s"}, ${result.hits.length} hit${result.hits.length === 1 ? "" : "s"}${byCategory ? ` (${byCategory})` : ""}, ${Math.round(performance.now() - started)} ms`);
+  if (result.errors.length > 0) { console.error("check-publishable: the check is incomplete, so it fails"); return 2; }
   return result.hits.length > 0 ? 1 : 0;
 }
 

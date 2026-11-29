@@ -59,6 +59,22 @@ interface Usage { calls: number; tokens: number; failures: number }
 interface DecisionUsage { month: string; spent: number; byPurpose: Record<string, Usage>; lastUsedAt: number | null; lastError: string | null }
 type RawResult = { answers?: Record<string, Record<string, unknown> | undefined>; usage?: { input_tokens?: unknown } };
 
+/**
+ * The longest start of `text` whose JSON form fits `MAX_STATE_CHARS`, which `run` checks. A quote, a line break, or a
+ * control character takes more than one character in JSON, so cutting the text itself to the limit is not enough.
+ * A cut never splits a surrogate pair.
+ */
+export function fitState(text: string): string {
+  let cut = text.slice(0, MAX_STATE_CHARS);
+  for (let size = JSON.stringify(cut).length; size > MAX_STATE_CHARS; size = JSON.stringify(cut).length) {
+    // Each escaped character takes at most six, so this removes at least the excess and never loops long.
+    cut = cut.slice(0, Math.max(0, cut.length - Math.ceil((size - MAX_STATE_CHARS) / 6) - 1));
+    if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  }
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return cut;
+}
+
 const unit = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 
 export class Decisions {
@@ -66,6 +82,13 @@ export class Decisions {
     db.all("CREATE TABLE IF NOT EXISTS umpi_decision_usage (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)");
   }
   available(): boolean { return this.ai !== undefined; }
+  /** True when this month's budget is used: every call is refused until `budgetResetsAt`. */
+  budgetUsed(): boolean { return this.state().spent >= this.budget(); }
+  /** The start of the next month in UTC, when usage is counted from zero again. */
+  budgetResetsAt(): number {
+    const now = new Date(this.now());
+    return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+  }
   private month(): string { return new Date(this.now()).toISOString().slice(0, 7); }
   private state(): DecisionUsage {
     const row = this.db.all<{ data: string }>("SELECT data FROM umpi_decision_usage WHERE id=1")[0];
@@ -112,7 +135,7 @@ export class Decisions {
   async ask<Q extends Record<string, DecisionQuestion>>(purpose: string, state: unknown, questions: Q, options: { model?: DecisionModel } = {}): Promise<DecisionAnswers<Q>> {
     const ids = Object.keys(questions);
     if (!ids.length || ids.length > 64) throw new StateError(400, "A decision takes 1 to 64 questions");
-    const body = typeof state === "string" ? state.slice(0, MAX_STATE_CHARS) : state;
+    const body = typeof state === "string" ? fitState(state) : state;
     return this.run(purpose, options.model ?? "fast", { state: body, questions }, raw => {
       const answers: Record<string, unknown> = {};
       for (const id of ids) {
@@ -139,7 +162,7 @@ export class Decisions {
     const names = Object.keys(fields);
     if (!names.length || names.length > 64) throw new StateError(400, "An extraction takes 1 to 64 fields");
     if (!state.trim()) throw new StateError(400, "An extraction needs text");
-    return this.run(purpose, EXTRACTION_MODEL, { state: state.slice(0, MAX_STATE_CHARS), fields }, raw => {
+    return this.run(purpose, EXTRACTION_MODEL, { state: fitState(state), fields }, raw => {
       const answers: Record<string, Extracted> = {};
       for (const name of names) {
         const answer = raw[name];
@@ -246,10 +269,12 @@ export async function chooseEffort(decisions: Decisions, message: string, previo
   if (!decisions.available()) return options.fallback;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const answer = await Promise.race([
-      decisions.ask("effort", { previousReply: previousReply?.slice(-1_500) ?? null, message: message.slice(0, 4_000) }, EFFORT_QUESTION),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DecisionUnavailable("timed out")), options.timeoutMs); }),
-    ]);
+    // A late answer is dropped: its rejection is handled here, and the time limit resolves instead of rejecting, so
+    // neither can surface as an unhandled rejection after the race is decided.
+    const asked = decisions.ask("effort", { previousReply: previousReply?.slice(-1_500) ?? null, message: message.slice(0, 4_000) }, EFFORT_QUESTION);
+    asked.catch(() => undefined);
+    const answer = await Promise.race([asked, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), options.timeoutMs); })]);
+    if (!answer) return options.fallback;
     const choice = answer.effort.choice as keyof typeof EFFORT_OF;
     return (answer.effort.probabilities[choice] ?? 0) >= EFFORT_MIN_CONFIDENCE ? EFFORT_OF[choice] : options.fallback;
   } catch { return options.fallback; }

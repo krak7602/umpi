@@ -1,5 +1,5 @@
 import { InputError, boundedText, identifier, record, timestamp } from "../shared/protocol.js";
-import { MAX_IMAGES_PER_MESSAGE, VoiceNoteError, type TelegramDocument, type TelegramImage } from "../shared/voice-note.js";
+import { IMAGE_TYPES, MAX_IMAGE_BYTES, MAX_IMAGES_PER_MESSAGE, VoiceNoteError, type TelegramDocument, type TelegramImage } from "../shared/voice-note.js";
 import type { ChatLog } from "./chat.js";
 import type { SpeechWordStore } from "./speech-words.js";
 import { KNOCK_SNOOZE_MINUTES } from "../shared/knock.js";
@@ -13,7 +13,11 @@ import { parseAction } from "./t3-actions.js";
 
 export interface CompanionHttpContext {
   companion: CompanionStore;
-  config: TelegramConfig & { UMPI_CONTROL_TOKEN?: string; UMPI_EXECUTOR_TOKEN?: string };
+  config: TelegramConfig & { UMPI_CONTROL_TOKEN?: string; UMPI_EXECUTOR_TOKEN?: string; UMPI_BROWSER_SYNC_TOKEN?: string };
+  /** Called once a request's credential was checked: a paired device's or the control token, never a pairing claim. */
+  authenticated?(): void;
+  /** Closes a device's open chat sockets, when its session ends. */
+  closeDevice?(deviceId: string): void;
   wake(): Promise<void>;
   requireModel(): Promise<void>;
   chat: ChatLog;
@@ -57,6 +61,8 @@ export interface AppMedia { kind: "photos" | "video" | "audio" | "file" | "voice
 export interface AppMessage { text: string; sentAt?: string; voice?: true; spoken?: true; interrupts?: string; heard?: string; images?: TelegramImage[]; document?: TelegramDocument; context?: string; media?: AppMedia }
 
 const MAX_APP_MESSAGE_BYTES = 15_000_000;
+/** Base64 characters of every image of one message together: the store's combined image limit, about 1.4 million characters. */
+const MAX_APP_IMAGE_CHARS = Math.ceil((MAX_IMAGE_BYTES + 2 * MAX_IMAGES_PER_MESSAGE) / 3) * 4;
 function chatPosition(value: string | null): number | undefined {
   if (value === null) return undefined;
   if (!/^\d{1,15}$/.test(value)) throw new InputError("Invalid chat position");
@@ -88,7 +94,11 @@ async function appMessage(body: unknown, readFile: CompanionHttpContext["readFil
   if (input.images !== undefined) {
     if (!Array.isArray(input.images) || !input.images.length || input.images.length > MAX_IMAGES_PER_MESSAGE) throw new InputError(`Send 1 to ${MAX_IMAGES_PER_MESSAGE} images`);
     images = input.images.map(item => { const image = record(item); exactKeys(image, ["data", "mimeType"]);
-      return { data: boundedText(image.data, 1_500_000, "image data"), mimeType: boundedText(image.mimeType, 32, "image type") as TelegramImage["mimeType"] }; });
+      const mimeType = boundedText(image.mimeType, 32, "image type");
+      if (!(IMAGE_TYPES as readonly string[]).includes(mimeType)) throw new InputError(`Images must be ${IMAGE_TYPES.join(", ")}`);
+      return { data: boundedText(image.data, MAX_APP_IMAGE_CHARS, "image data"), mimeType: mimeType as TelegramImage["mimeType"] }; });
+    // The images wait in one SQLite row until the model takes them, so all of them together stay under the 2 MB row limit.
+    if (images.reduce((sum, image) => sum + image.data.length, 0) > MAX_APP_IMAGE_CHARS) throw new InputError(`The images together are larger than ${Math.round(MAX_IMAGE_BYTES / 1_048_576)} MB; send fewer or smaller images`);
   }
   let document: TelegramDocument | undefined;
   if (input.file !== undefined) {
@@ -117,17 +127,23 @@ export async function companionRequest(request: Request, context: CompanionHttpC
   await authorize(request, config, authorization => companion.authenticate(authorization));
   if (role === "pair") {
     const input = parsePairClaim(await readJson(request, 8_192));
-    for (const secret of [config.UMPI_CONTROL_TOKEN, config.UMPI_EXECUTOR_TOKEN]) {
+    // No server credential may become a device's token: control, executor, or browser synchronizer.
+    for (const secret of [config.UMPI_CONTROL_TOKEN, config.UMPI_EXECUTOR_TOKEN, config.UMPI_BROWSER_SYNC_TOKEN]) {
       if (secret && await secretEqual(input.token, secret)) throw new InputError("Device token must be independently generated");
     }
     await context.wake();
     return Response.json(companion.claimPairing(input));
   }
+  context.authenticated?.();
   if (role === "control") {
     if (path === "/api/companion/state") return Response.json(companion.snapshot());
     if (path === "/api/companion/pairings") return Response.json(companion.createPairing(await readJson(request, 1_024)));
     if (request.method === "DELETE") {
-      await context.wake(); return Response.json(companion.revoke(path.slice("/api/companion/devices/".length)));
+      const deviceId = path.slice("/api/companion/devices/".length);
+      await context.wake();
+      const revoked = companion.revoke(deviceId);
+      context.closeDevice?.(deviceId);
+      return Response.json(revoked);
     }
     const body = await readJson(request);
     await context.wake();
@@ -180,6 +196,8 @@ export async function companionRequest(request: Request, context: CompanionHttpC
   if (path === "/api/device/speech-words" && request.method === "GET") return Response.json(context.speechWords.read());
   if (path === "/api/device/session") {
     await context.wake(); companion.requireDevice(device.id); companion.revoke(device.id);
+    // A signed-out device's live chat view ends now, not at the next chat change.
+    context.closeDevice?.(device.id);
     return Response.json({ ok: true });
   }
   const body = await readJson(request, path === "/api/device/messages" ? MAX_APP_MESSAGE_BYTES : undefined);

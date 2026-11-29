@@ -150,3 +150,41 @@ test("the staged check reads the index, skips private and ignored files, and hid
     assert.deepEqual(all.hits.map((hit) => `${hit.path}:${hit.category}`), [".dev.vars:private-file"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("an encrypted traditional PEM key is reported, with its headers between the BEGIN line and the material", () => {
+  const body = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgq7Rk2Zp9Lm4Xw8Tn";
+  // Built from parts, so that this file has no hit.
+  const proc = "Proc-" + "Type: 4,ENCRYPTED", dek = "DEK-" + "Info: AES-128-CBC," + "9F3C1E7A4B8D2F60" + "55AA13C7E9D04B6F";
+  assert.deepEqual(categories(`-----BEGIN RSA PRIVATE KEY-----\n${proc}\n${dek}\n\n${body}\n-----END RSA PRIVATE KEY-----`), ["private-key"]);
+  assert.deepEqual(categories(`const pem = "-----BEGIN RSA PRIVATE KEY-----\\n${proc}\\n${dek}\\n\\n${body}\\n-----END RSA PRIVATE KEY-----";`), ["private-key"]);
+  // The headers alone are still an encrypted key, even with the material cut off.
+  assert.deepEqual(categories(`-----BEGIN EC PRIVATE KEY-----\n${proc}\n${dek}\n`), ["private-key"]);
+  assert.deepEqual(categories(`-----BEGIN ENCRYPTED PRIVATE KEY-----\n${body}\n-----END ENCRYPTED PRIVATE KEY-----`), ["private-key"]);
+  assert.deepEqual(categories("A traditional key may start with Proc-Type: 4,ENCRYPTED after -----BEGIN RSA PRIVATE KEY----- in old files."), []);
+});
+
+test("the check fails closed: no repository, no files, or an unreadable index is an error, not a clean result", () => {
+  const outside = mkdtempSync(join(tmpdir(), "umpi-publishable-none-"));
+  const root = mkdtempSync(join(tmpdir(), "umpi-publishable-empty-"));
+  const git = (...args: string[]): void => { execFileSync("git", args, { cwd: root, stdio: "ignore" }); };
+  try {
+    // Not a repository: every git command fails, in both modes.
+    for (const all of [false, true]) {
+      const result = checkPublishable(outside, { all });
+      assert.equal(result.errors.length, 1, `all: ${all}`);
+      assert.match(result.errors[0]!, /^git (diff|ls-files) failed with exit status \d+/);
+    }
+    // A repository with no file: `--all` saw nothing, so it cannot report the tree clean.
+    git("init", "--quiet"); git("config", "user.name", "Kettle Contributors"); git("config", "user.email", "contributors@example.org");
+    assert.deepEqual(checkPublishable(root, { all: true }).errors, ["git listed no file; nothing was checked"]);
+    // An empty commit set is still a clean staged check: there is nothing to publish.
+    assert.deepEqual(checkPublishable(root).errors, []);
+    writeFileSync(join(root, "clean.ts"), "export const greeting = \"hello\";\n");
+    git("add", "clean.ts");
+    const staged = checkPublishable(root);
+    assert.deepEqual(staged.errors, []); assert.equal(staged.files, 1);
+    // The working-tree check reads the same file.
+    const bare = checkPublishable(root, { all: true });
+    assert.deepEqual(bare.errors, []); assert.equal(bare.files, 1);
+  } finally { rmSync(outside, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
+});

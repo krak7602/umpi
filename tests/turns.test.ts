@@ -3,6 +3,7 @@ import test, { type TestContext } from "node:test";
 import { Store, type Operation } from "../src/worker/store.js";
 import { TURN_CHECK_MS, TURN_RETRY_MS, TURN_WAIT_MS, Turns, setThinkingLevel, type TurnAnswer, type TurnHost } from "../src/worker/turns.js";
 import { flush, openDatabase } from "./support/liveness.js";
+import { interruptedReply } from "../src/worker/speech-relay.js";
 
 /**
  * The turn driver (`src/worker/turns.ts`) against a real `Store` and a simulated model harness. The world's `wake`
@@ -179,4 +180,80 @@ test("the thinking level is written only when it differs from the one in effect"
   assert.equal(await setThinkingLevel(conversation, "low", undefined), false);
   assert.equal(commits, 1);
   assert.equal(level, "low");
+});
+
+/** A host whose parts each test sets: a real store, and a harness that records what it was asked to do. */
+function bareHost(t: TestContext, change: Omit<Partial<TurnHost>, "harness"> & { harness?: Partial<TurnHost["harness"]> } = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: START });
+  const sqlite = openDatabase(); t.after(() => sqlite.sqlite.close());
+  const store = new Store(sqlite.db);
+  store.setSession("telegram", "owner-telegram"); store.registerBackgroundSession("review", "telegram");
+  const log = { submits: [] as string[], aborts: [] as string[], finished: [] as string[], faults: [] as unknown[], wakes: 0 };
+  const answers = new Map<string, TurnAnswer>(), waiting = new Map<string, (answer: TurnAnswer) => void>();
+  const host: TurnHost = {
+    store, modelReady: async () => true, prepare: async () => undefined, beforeSubmit: async () => undefined,
+    backgroundActionable: () => true, backgroundCurrent: () => true,
+    finish: async (op, answer) => { log.finished.push(op.id); store.settle(op.id, answer.text ?? "", answer.status !== "done"); },
+    resultFailed: error => { log.faults.push(error); }, driveFailed: error => { log.faults.push(error); },
+    wake: async () => { log.wakes++; }, track: () => undefined,
+    ...change,
+    harness: {
+      async submit(_input, options) { log.submits.push(options.operationId); },
+      async wait(id) { const answer = answers.get(id); if (answer) return answer; return new Promise<TurnAnswer>(resolve => { waiting.set(id, resolve); }); },
+      // As the harness does: a stopped run ends its wait without an answer.
+      async abort(options) { log.aborts.push(options.operationId); waiting.get(options.operationId)?.({ status: "unanswered", reason: "aborted" }); },
+      ...change.harness,
+    },
+  };
+  return { store, log, answers, turns: new Turns(host) };
+}
+
+test("a submit that fails in the request leaves the turn to the coordinator, which submits it again", async t => {
+  let fail = true;
+  const h = bareHost(t, { harness: { async submit(_input, options) { if (fail) { fail = false; throw new Error("network reset"); } h.log.submits.push(options.operationId); } } });
+  const op = h.store.admit("m1", "Water the ferns on Friday", "telegram", "owner-telegram", { kind: "app-text" });
+  await h.turns.submitDirect(op);
+  assert.equal(h.store.operation(op.id)!.status, "admitted", "the turn is still durable");
+  assert.equal(h.log.faults.length, 1, "the failure is recorded");
+  assert.equal(h.log.wakes, 1, "the coordinator is woken, so the turn is not stranded");
+  await h.turns.drive();
+  assert.deepEqual(h.log.submits, [op.id]);
+  assert.equal(h.store.operation(op.id)!.status, "submitted");
+});
+
+test("talking over a spoken reply while it is being submitted ends the turn, and the run it started is stopped", async t => {
+  // During the speech relay setup: nothing is submitted.
+  {
+    const h = bareHost(t, { beforeSubmit: async op => { h.store.interrupt(op.id, interruptedReply, "Hel"); } });
+    const op = h.store.admit("m1", "Read me the plan", "telegram", "owner-telegram", { kind: "app-voice", spoken: true });
+    await h.turns.submitDirect(op);
+    assert.deepEqual(h.log.submits, []);
+    assert.equal(h.store.operation(op.id)!.status, "done");
+    t.mock.timers.reset();
+  }
+  // During the submit itself: the run is stopped at once.
+  {
+    const h = bareHost(t, { harness: { async submit(_input, options) { h.log.submits.push(options.operationId); h.store.interrupt(options.operationId, interruptedReply, "Hel"); } } });
+    const op = h.store.admit("m2", "Read me the plan", "telegram", "owner-telegram", { kind: "app-voice", spoken: true });
+    await h.turns.submitDirect(op);
+    assert.deepEqual(h.log.submits, [op.id]);
+    assert.deepEqual(h.log.aborts, [op.id]);
+    assert.equal(h.store.operation(op.id)!.status, "done", "the turn ends as interrupted, not submitted");
+    assert.deepEqual(h.turns.following(), []);
+  }
+});
+
+test("a background turn the driver stopped ends as no longer actionable, not as a model failure", async t => {
+  let actionable = true;
+  const h = bareHost(t, { backgroundActionable: () => actionable });
+  const op = h.store.admitBackground("review-1", "Check the commitments", "telegram", "review", "run-1");
+  await h.turns.drive();
+  assert.equal(h.store.operation(op.id)!.status, "submitted");
+  actionable = false;
+  await h.turns.drive();
+  await flush();
+  assert.deepEqual(h.log.aborts, [op.id]);
+  assert.deepEqual(h.log.finished, [], "the model-failure path is not taken");
+  assert.equal(h.store.operation(op.id)!.status, "failed");
+  assert.equal(h.store.operation(op.id)!.error, "Background review is no longer actionable.");
 });

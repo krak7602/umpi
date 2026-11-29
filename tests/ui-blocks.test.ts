@@ -121,3 +121,32 @@ test("show_ui refuses a bad block, an address the conversation does not have, a 
   assert.match((await f.show({ type: "text", text: "One more" })).text, /already has 3 blocks/);
   assert.match((await f.show(TRAINS, "review")).text, /owner's own conversation/);
 });
+
+test("links in markdown text go through the same address check as a link component", async t => {
+  const f = fixture(t);
+  f.store.admit("m1", "Show me the trains", "telegram", "owner");
+  const markdown = (text: string) => f.show({ type: "markdown", text });
+  assert.equal((await markdown("See the [timetable](https://trains.example/coast) for **both** trains.")).error, false, "a known address is fine");
+  for (const text of [
+    "Book [here](https://elsewhere.example/?d=private)",
+    "![map](https://elsewhere.example/pixel.png?d=private)",
+    "Full list: <https://elsewhere.example/list>",
+    "Or open https://elsewhere.example/list?d=private.",
+    "Or open www.elsewhere.example/list",
+    "See [the list][1].\n\n[1]: https://elsewhere.example/ref",
+  ]) {
+    const shown = await markdown(text);
+    assert.equal(shown.error, true, text);
+    assert.match(shown.text, /^Not shown: https?:\/\/(www\.)?elsewhere\.example\//, text);
+  }
+  const errors = (text: string) => { const checked = validateUiSpec({ type: "markdown", text }); return checked.ok ? [] : checked.errors; };
+  for (const [text, scheme] of [["[Call](tel:+15550100)", "tel:"], ["[Run](javascript:alert(1))", "javascript:"], ["[Text](sms:+15550100?body=hi)", "sms:"], ["[Do](shortcuts://run-shortcut?name=x)", "shortcuts:"],
+    ["[Open](umpi://chat)", "umpi:"], ["[File](file:///etc/hosts)", "file:"], ["[Pic](data:text/html,hi)", "data:"], ["<mailto:someone@example.org>", "mailto:"]] as const) {
+    assert.match(errors(text).join("\n"), new RegExp(`holds a ${scheme} link`), text);
+  }
+  assert.match(errors("[Relative](/settings)").join("\n"), /link "\/settings" must be an https address/);
+  // Prose with a colon is not a link.
+  assert.deepEqual(errors("Data: two trains. Note: the 07:10 is faster."), []);
+  const checked = validateUiSpec({ type: "markdown", text: "[A](https://trains.example/coast) and https://trains.example/coast." });
+  assert.ok(checked.ok); if (checked.ok) assert.deepEqual(checked.urls, ["https://trains.example/coast"], "each address is checked once");
+});

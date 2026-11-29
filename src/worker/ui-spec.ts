@@ -59,6 +59,29 @@ export const UI_CATALOG: Record<string, { about: string; props: Record<string, P
   link: { about: "A link to a page.", props: { label: text(80, true), url: { kind: "url", required: true } } },
 };
 
+/**
+ * The link targets a markdown text holds, as written: inline links and images `[label](target)` and `![alt](target)`,
+ * reference definitions `[label]: target`, autolinks `<scheme:…>`, and bare `http(s)://` and `www.` addresses, which
+ * renderers turn into links by themselves. Each one is checked like a `url` property, so a link in markdown cannot
+ * carry text out that a link component could not.
+ */
+export function markdownLinks(text: string): string[] {
+  const found: string[] = [];
+  for (const match of text.matchAll(/\]\(\s*<?([^\s)>]*)/g)) found.push(match[1]!);
+  for (const match of text.matchAll(/^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*<?([^\s>]+)/gm)) found.push(match[1]!);
+  for (const match of text.matchAll(/<([a-z][a-z0-9+.-]{1,31}:[^\s<>]*)>/gi)) found.push(match[1]!);
+  for (const match of text.matchAll(/(?<![\w@.\/:-])(?:https?:\/\/|www\.)[^\s<>"'`\\^{}|[\]]+/gi)) {
+    // A sentence's own closing punctuation and an unmatched ")" are not part of the address.
+    let token = match[0].replace(/[.,;:!?*_~]+$/, "");
+    const opened = (token.match(/\(/g) ?? []).length, closed = (token.match(/\)/g) ?? []).length;
+    if (closed > opened) token = token.slice(0, token.lastIndexOf(")"));
+    found.push(/^www\./i.test(token) ? `https://${token}` : token);
+  }
+  return found;
+}
+/** Schemes that open something other than a web page: a phone call, a message, a shortcut, an app, a local file, or code. */
+const NON_WEB_SCHEME = /(?<![\w+.-])(?:javascript|vbscript|data|file|blob|tel|sms|mms|mailto|facetime|facetime-audio|shortcuts|umpi|intent|x-apple[\w.-]*|itms[\w-]*|maps|prefs|app-settings):\S/gi;
+
 export type UiNode = { type: string; [key: string]: unknown };
 export type UiCheck = { ok: true; spec: UiNode; urls: string[] } | { ok: false; errors: string[] };
 
@@ -135,6 +158,15 @@ export function validateUiSpec(value: unknown): UiCheck {
       if (out.action === "open" && out.url === undefined) fail(`${here}.url`, "is required for action open");
       if (out.action === "copy" && out.text === undefined) fail(`${here}.text`, "is required for action copy");
       if (out.action === "send" && (out.url !== undefined || out.text !== undefined)) fail(here, "a send button sends its label; it takes no url or text");
+    }
+    if (raw.type === "markdown" && typeof out.text === "string") {
+      const scheme = out.text.match(NON_WEB_SCHEME)?.[0];
+      if (scheme) fail(`${here}.text`, `holds a ${scheme.slice(0, scheme.indexOf(":") + 1)} link; a link in markdown must be an https address`);
+      for (const target of markdownLinks(out.text)) {
+        const url = normalizeWebUrl(target);
+        if (!url || !url.startsWith("https://") && !url.startsWith("http://")) { fail(`${here}.text`, `link "${target.slice(0, 60)}" must be an https address`); continue; }
+        urls.push(url);
+      }
     }
     if (raw.type === "table" && Array.isArray(out.columns) && Array.isArray(out.rows)) {
       const width = out.columns.length;
