@@ -68,6 +68,25 @@ extension View {
     }
 }
 
+extension MermaidView {
+    /// `source` as a JavaScript string literal for an inline `<script>`: JSON, with `<` written as `\u003c`, so text
+    /// such as `</script>` in a diagram cannot end the script.
+    nonisolated static func scriptLiteral(_ source: String) -> String {
+        let json = (try? JSONEncoder().encode(source)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
+        return json.replacingOccurrences(of: "<", with: "\\u003c")
+    }
+
+    /// The view loads only its own page and the renderer next to it in the app: `about:blank`, or a file in the app.
+    nonisolated static func allowsLoad(_ url: URL?, bundle: URL = Bundle.main.bundleURL) -> Bool {
+        guard let url else { return false }
+        if url.absoluteString == "about:blank" { return true }
+        guard url.isFileURL else { return false }
+        let root = bundle.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        return path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+    }
+}
+
 @MainActor private struct MermaidWebView {
     let source: String
     @Binding var height: CGFloat
@@ -105,7 +124,7 @@ extension View {
     private func load(_ view: WKWebView, _ coordinator: Coordinator) {
         coordinator.loaded = source
         guard let script = Bundle.main.url(forResource: "pele.global", withExtension: "js") else { failed = true; return }
-        let encoded = (try? JSONEncoder().encode(source)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
+        let encoded = MermaidView.scriptLiteral(source)
         // The source is passed as a JSON string; Pele escapes diagram text and filters links and styles.
         let html = """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -171,7 +190,7 @@ extension View {
                 await openOutside(url)
                 return .cancel
             }
-            return action.navigationType == .other ? .allow : .cancel
+            return action.navigationType == .other && MermaidView.allowsLoad(action.request.url) ? .allow : .cancel
         }
     }
 }

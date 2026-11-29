@@ -17,6 +17,22 @@ final class EffectTests: XCTestCase {
                      createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z")
     }
 
+    func testLiveActivityRegistrationsCarryThePushEnvironmentBeforeAnyPushToken() {
+        XCTAssertEqual(DeviceCapabilities.configuredEnvironment("development"), "sandbox", "Xcode's development environment is APNs' sandbox")
+        XCTAssertEqual(DeviceCapabilities.configuredEnvironment("sandbox"), "sandbox")
+        XCTAssertEqual(DeviceCapabilities.configuredEnvironment("production"), "production")
+        XCTAssertNil(DeviceCapabilities.configuredEnvironment("staging"))
+        XCTAssertNil(DeviceCapabilities.configuredEnvironment(""))
+        XCTAssertNil(DeviceCapabilities.configuredEnvironment(nil))
+        // Known from the app's configuration at once: an activity token registered before the push token is accepted.
+        let url = temporaryLedger()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let effects = DeviceCapabilities(ledgerURL: url)
+        let configured = DeviceCapabilities.configuredEnvironment(Bundle.main.object(forInfoDictionaryKey: "APNSEnvironment") as? String)
+        XCTAssertNotNil(configured, "the app's Info.plist names its APNs environment")
+        XCTAssertEqual(effects.apnsEnvironment, configured)
+    }
+
     func testDurableIntentAndReceiptSurviveReopening() throws {
         let url = temporaryLedger()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

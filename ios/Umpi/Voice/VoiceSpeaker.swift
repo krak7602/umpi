@@ -21,7 +21,12 @@ final class VoiceSpeaker: @unchecked Sendable {
     /// Stretches written for the current reply.
     private var written = 0
     private var next = 0
-    var voice = Voice(identifier: nil, rate: AVSpeechUtteranceDefaultSpeechRate, pitch: 1)
+    /// Read and written on `queue` only; `voice` reaches it from other threads.
+    private var _voice = Voice(identifier: nil, rate: AVSpeechUtteranceDefaultSpeechRate, pitch: 1)
+    var voice: Voice {
+        get { queue.sync { _voice } }
+        set { queue.async { self._voice = newValue } }
+    }
     var onEvent: (@Sendable (Event) -> Void)?
 
     init(audio: VoiceAudio) {
@@ -35,7 +40,8 @@ final class VoiceSpeaker: @unchecked Sendable {
         queue.async { self.pending.append(sentence); self.writeNext() }
     }
 
-    /// Stops at once and forgets what was not spoken yet.
+    /// Stops at once and forgets what was not spoken yet. Playback stops on the same queue that plays, so a buffer
+    /// being handed to the player at this moment cannot start after the stop.
     func stop() {
         queue.async {
             self.generation += 1
@@ -44,8 +50,8 @@ final class VoiceSpeaker: @unchecked Sendable {
             self.written = 0
             self.writing = false
             self.synthesizer.stopSpeaking(at: .immediate)
+            self.audio.stopPlayback()
         }
-        audio.stopPlayback()
     }
 
     /// True while a sentence is being written or played.
@@ -54,7 +60,7 @@ final class VoiceSpeaker: @unchecked Sendable {
     private func writeNext() {
         guard !writing, !pending.isEmpty else { return }
         // Only Kokoro's stretches are capped; an iOS voice reads any length the same.
-        let (text, taken) = Self.nextStretch(of: pending, first: written == 0, limit: voice.kokoro != nil ? Self.stretchLimit : .max)
+        let (text, taken) = Self.nextStretch(of: pending, first: written == 0, limit: _voice.kokoro != nil ? Self.stretchLimit : .max)
         pending.removeFirst(taken)
         written += 1
         writing = true
@@ -62,7 +68,7 @@ final class VoiceSpeaker: @unchecked Sendable {
         let generation = self.generation
         texts[number] = text
         unplayed[number] = 0
-        if let kokoro = voice.kokoro { speakWithKokoro(text, voice: kokoro, number: number, generation: generation); return }
+        if let kokoro = _voice.kokoro { speakWithKokoro(text, voice: kokoro, number: number, generation: generation); return }
         writeWithApple(text, number: number, generation: generation)
     }
 
@@ -90,7 +96,7 @@ final class VoiceSpeaker: @unchecked Sendable {
 
     /// Kokoro makes the whole stretch at once, then it plays; if it fails, this stretch uses the iOS voice instead.
     private func speakWithKokoro(_ text: String, voice kokoro: String, number: Int, generation: Int) {
-        let speed = voice.kokoroSpeed
+        let speed = _voice.kokoroSpeed
         Task {
             var samples: [Float]?, notReady = false
             do {
@@ -128,6 +134,7 @@ final class VoiceSpeaker: @unchecked Sendable {
 
     private func writeWithApple(_ text: String, number: Int, generation: Int) {
         let utterance = AVSpeechUtterance(string: text)
+        let voice = _voice
         if let identifier = voice.identifier, let chosen = AVSpeechSynthesisVoice(identifier: identifier) { utterance.voice = chosen }
         else { utterance.voice = VoiceCatalog.bestDefault() }
         utterance.rate = voice.rate

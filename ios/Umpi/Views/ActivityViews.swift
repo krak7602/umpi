@@ -120,7 +120,9 @@ struct JobDetailView: View {
                         if !job.isTerminal {
                             Button("Request cancellation", role: .destructive) { cancel = job }
                                 .accessibilityIdentifier("job.cancel")
+                            #if os(iOS)
                             Button("Track with Live Activity") { Task { await effects.track(jobID: jobID) } }
+                            #endif
                         }
                         if let error = effects.errorMessage { Text(error) }
                     }

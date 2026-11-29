@@ -44,8 +44,6 @@ struct MemoryReview: Codable, Equatable, Identifiable, Sendable {
     static let shared = MemoryReviewModel()
 
     private(set) var reviews: [MemoryReview] = []
-    /// The last decision could not be made; shown under the card.
-    private(set) var problem: String?
 
     var pending: [MemoryReview] { reviews.filter(\.pending) }
     func review(_ id: String) -> MemoryReview? { reviews.first { $0.id == id } }
@@ -54,34 +52,48 @@ struct MemoryReview: Codable, Equatable, Identifiable, Sendable {
 
     struct List: Decodable { var reviews: [MemoryReview] }
 
-    func load(_ store: CompanionStore) async {
+    /// False when the list could not be read; the last one stays.
+    @discardableResult func load(_ store: CompanionStore) async -> Bool {
         guard let transport = store.chatTransport,
               let data = try? await transport.send(path: "/api/device/memory/reviews", method: "GET", body: nil),
-              let list = try? JSONDecoder().decode(List.self, from: data) else { return }
+              let list = try? JSONDecoder().decode(List.self, from: data) else { return false }
         if list.reviews != reviews { reviews = list.reviews }
+        return true
     }
 
     /// Approves or rejects through the review card's own button on the coordinator; the card then shows the outcome.
-    func decide(_ store: CompanionStore, _ id: String, approve: Bool) async {
-        guard let transport = store.chatTransport else { problem = "Not connected to Umpi."; return }
+    /// Throws when the decision did not reach the coordinator, so the card that asked shows why.
+    func decide(_ store: CompanionStore, _ id: String, approve: Bool) async throws {
+        guard let transport = store.chatTransport else { throw MemoryReviewError("Not connected to Umpi.") }
         do {
             _ = try await transport.send(path: "/api/device/memory/reviews/\(id)/\(approve ? "approve" : "reject")", method: "POST", body: Data("{}".utf8))
-            problem = nil
         } catch {
-            problem = (error as? LocalizedError)?.errorDescription ?? "The decision could not be sent. Nothing was changed."
+            await load(store)
+            throw MemoryReviewError((error as? LocalizedError)?.errorDescription ?? "The decision could not be sent. Nothing was changed.")
         }
         await load(store)
     }
+
+    /// Forgets the reviews shown, when this device is disconnected.
+    func clear() { reviews = [] }
+}
+
+struct MemoryReviewError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
 }
 
 /// A memory review as a card: the topic, why, the lines removed and added, the whole topic on request, and Reject and
 /// Approve. The same card is in the chat and in Work, and changes in place once decided.
 struct MemoryReviewCard: View {
     let review: MemoryReview
-    /// Approve (true) or reject; nil where the card cannot be answered.
-    var answer: ((Bool) -> Void)?
+    /// Approve (true) or reject; nil where the card cannot be answered. Throws when the decision was not saved.
+    var answer: ((Bool) async throws -> Void)?
     @State private var working = false
     @State private var showsWhole = false
+    /// Why this card's last decision was not saved.
+    @State private var problem: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -114,8 +126,6 @@ struct MemoryReviewCard: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onChange(of: review.status) { _, _ in working = false }
-        .onChange(of: MemoryReviewModel.shared.problem) { _, problem in if problem != nil { working = false } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("memory.review.\(review.id)")
     }
@@ -161,30 +171,41 @@ struct MemoryReviewCard: View {
         }
     }
 
+    private func decide(_ approve: Bool) {
+        guard let answer, !working else { return }
+        working = true
+        problem = nil
+        Task {
+            defer { working = false }
+            do { try await answer(approve) }
+            catch { problem = (error as? LocalizedError)?.errorDescription ?? "The decision could not be sent. Nothing was changed." }
+        }
+    }
+
     @ViewBuilder private var state: some View {
         if review.pending && working {
             HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Saving your decision…") }.font(.subheadline).padding(.top, 2)
-        } else if review.pending, let answer {
+        } else if review.pending, answer != nil {
             #if os(macOS)
             HStack(spacing: 8) {
                 Spacer()
-                Button { working = true; answer(false) } label: { Text("Reject").frame(minWidth: 64) }
+                Button { decide(false) } label: { Text("Reject").frame(minWidth: 64) }
                     .buttonStyle(.bordered)
-                Button { working = true; answer(true) } label: { Text("Approve").frame(minWidth: 64) }
+                Button { decide(true) } label: { Text("Approve").frame(minWidth: 64) }
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(.regular).padding(.top, 2)
             #else
             HStack(spacing: 8) {
-                Button { working = true; answer(false) } label: { Text("Reject").foregroundStyle(.primary).frame(maxWidth: .infinity) }
+                Button { decide(false) } label: { Text("Reject").foregroundStyle(.primary).frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered).tint(Color(.systemGray))
-                Button { working = true; answer(true) } label: { Text("Approve").fontWeight(.semibold).frame(maxWidth: .infinity) }
+                Button { decide(true) } label: { Text("Approve").fontWeight(.semibold).frame(maxWidth: .infinity) }
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(.large).padding(.top, 2)
             #endif
             Text("Only this topic changes. Approve saves the text under After.").font(.caption2).foregroundStyle(.tertiary).frame(maxWidth: .infinity)
-            if let problem = MemoryReviewModel.shared.problem { Text(problem).font(.caption).foregroundStyle(.red) }
+            if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
         } else {
             HStack(spacing: 6) {
                 Image(systemName: review.status == "approved" ? "checkmark.circle.fill" : review.status == "rejected" ? "xmark.circle" : "clock.badge.exclamationmark")
@@ -200,20 +221,36 @@ struct MemoryReviewCard: View {
 struct MemoryReviewView: View {
     @Environment(CompanionStore.self) private var store
     let id: String
+    /// Nil while the list is being read; then whether it could be read.
+    @State private var loaded: Bool?
     var body: some View {
         ScrollView {
             if let review = MemoryReviewModel.shared.review(id) {
                 MemoryReviewCard(review: review) { approve in
-                    Task { await MemoryReviewModel.shared.decide(store, id, approve: approve) }
+                    try await MemoryReviewModel.shared.decide(store, id, approve: approve)
                 }
                 .padding(20)
-            } else {
+            } else if loaded == nil {
                 ProgressView().padding(.top, 80)
+            } else {
+                ContentUnavailableView {
+                    Label(loaded == true ? "No longer here" : "Couldn't load", systemImage: loaded == true ? "tray" : "exclamationmark.triangle")
+                } description: {
+                    Text(loaded == true ? "This memory update was removed or is too old to list." : "The memory update could not be read. Check the connection and try again.")
+                } actions: {
+                    if loaded == false { Button("Try again") { Task { await load() } } }
+                }
+                .padding(.top, 40)
             }
         }
         .readableWidth()
         .navigationTitle("Memory update")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await MemoryReviewModel.shared.load(store) }
+        .task { await load() }
+    }
+
+    private func load() async {
+        loaded = nil
+        loaded = await MemoryReviewModel.shared.load(store)
     }
 }

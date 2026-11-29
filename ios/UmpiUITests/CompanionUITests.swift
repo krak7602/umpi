@@ -4,6 +4,17 @@ import XCTest
 /// code and origin to the test runner; no app data, network, or effects are mocked.
 @MainActor
 final class CompanionUITests: XCTestCase {
+    /// A paired app opens on Chat; workflows are in Work.
+    private func openWorkflows(_ app: XCUIApplication, timeout: TimeInterval) {
+        let chat = app.tabBars.buttons["Chat"]
+        XCTAssertTrue(chat.waitForExistence(timeout: timeout), "A paired app shows its tabs.")
+        XCTAssertTrue(chat.isSelected, "Chat is the first tab.")
+        app.tabBars.buttons["Work"].tap()
+        let workflows = app.buttons["work.workflows"]
+        XCTAssertTrue(workflows.waitForExistence(timeout: 10), "Work lists Workflows.")
+        workflows.tap()
+    }
+
     func testPairCreateEditAndRefreshPreservesDraft() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let origin = environment["UMPI_UI_TEST_ORIGIN"],
@@ -20,8 +31,9 @@ final class CompanionUITests: XCTestCase {
         XCTAssertTrue(connect.waitForExistence(timeout: 10), "Use a clean simulator app installation; this test must exercise real pairing.")
         XCTAssertEqual(app.textFields["pairing.server"].value as? String, origin)
         connect.tap()
+        openWorkflows(app, timeout: 45)
         let create = app.buttons["workflows.create"]
-        XCTAssertTrue(create.waitForExistence(timeout: 45), "Real coordinator pairing must succeed.")
+        XCTAssertTrue(create.waitForExistence(timeout: 10), "Workflows open from Work.")
 
         create.tap()
         let title = "UI verification \(UUID().uuidString)"
@@ -48,6 +60,7 @@ final class CompanionUITests: XCTestCase {
 
         app.terminate()
         app.launch()
+        openWorkflows(app, timeout: 15)
         let restoredWorkflow = app.staticTexts[title].firstMatch
         XCTAssertTrue(restoredWorkflow.waitForExistence(timeout: 15))
         restoredWorkflow.tap()

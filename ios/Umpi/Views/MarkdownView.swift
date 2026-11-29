@@ -228,7 +228,7 @@ indirect enum MarkdownBlock: Equatable {
         case let strike as Strikethrough: return styled(strike.children, .strikethrough)
         case let link as Markdown.Link:
             var run = inline(link.children)
-            if let destination = link.destination, let url = URL(string: destination) { run.link = url }
+            if let url = safeLink(link.destination) { run.link = url }
             return run
         case let image as Markdown.Image:
             return AttributedString("[\(image.plainText.isEmpty ? "image" : image.plainText)]")
@@ -265,6 +265,17 @@ indirect enum MarkdownBlock: Equatable {
         }
         result += AttributedString(String(rest))
         return result
+    }
+
+    /// A link Markdown may open: a web page or an email address. Other schemes (another app's, `file:`, `javascript:`)
+    /// stay plain text, as the text may come from the model or a note.
+    static func safeLink(_ destination: String?) -> URL? {
+        guard let destination, let url = URL(string: destination), let scheme = url.scheme?.lowercased() else { return nil }
+        switch scheme {
+        case "http", "https": return url.host?.isEmpty == false ? url : nil
+        case "mailto": return url
+        default: return nil
+        }
     }
 
     /// Web addresses written out in plain text become links, as Telegram shows them. The parser itself links only

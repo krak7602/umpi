@@ -17,8 +17,11 @@ struct QueuedChangesView: View {
                     if let error = change.error { Label(error, systemImage: "exclamationmark.triangle") }
                     if change.kind.hasPrefix("job") && (change.status == "failed" || change.status == "conflict") {
                         Text("Return to Activity and review the latest exact command before making another decision. A stale approval cannot be retried here.")
-                    } else if change.status == "conflict" {
+                    } else if change.status == "conflict", store.conflicts.contains(where: { $0.id == change.id }) {
                         NavigationLink("Review workflow conflicts") { ConflictListView() }
+                    } else if change.status == "conflict" {
+                        Text("The coordinator's state changed, so this request no longer applies as queued. Discard it, then make the change again if it is still needed.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     } else if change.status == "failed" {
                         Button("Retry this change") { Task { await store.retryQueuedChange(id: change.id) } }
                             .accessibilityIdentifier("queue.retry.\(change.id)")

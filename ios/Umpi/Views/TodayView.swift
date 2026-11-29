@@ -161,18 +161,23 @@ struct TodayView: View {
     private func setTask(sourceLine: Int, checked: Bool, in text: String) async {
         var lines = text.components(separatedBy: "\n")
         guard let transport = store.chatTransport, lines.indices.contains(sourceLine) else { return }
+        // The owner may move to another day while this is sent: the answer is for this day only.
+        let targetDay = day
         let expected = lines[sourceLine]
         lines[sourceLine] = expected.replacingOccurrences(of: checked ? "[ ]" : "[x]", with: checked ? "[x]" : "[ ]", options: [.caseInsensitive], range: expected.range(of: checked ? "[ ]" : "[x]", options: .caseInsensitive))
         note?.text = lines.joined(separator: "\n")
         struct Body: Encodable { var day: String; var line: Int; var text: String; var checked: Bool }
         do {
             let data = try await transport.send(path: "/api/device/today/task", method: "POST",
-                                                body: JSONEncoder().encode(Body(day: day, line: sourceLine, text: expected, checked: checked)))
+                                                body: JSONEncoder().encode(Body(day: targetDay, line: sourceLine, text: expected, checked: checked)))
             let result = try JSONDecoder().decode(TaskResult.self, from: data)
-            note = DayNote(day: day, text: result.text, revision: result.revision)
-            if let note { TodayView.cache(note) }
+            let saved = DayNote(day: targetDay, text: result.text, revision: result.revision)
+            TodayView.cache(saved)
+            guard day == targetDay else { return }
+            note = saved
             if result.status == "conflict" { notice = "The note changed. Showing the latest." }
         } catch {
+            guard day == targetDay else { return }
             notice = (error as? LocalizedError)?.errorDescription ?? "The note could not be changed."
             await load()
         }

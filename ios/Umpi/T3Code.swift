@@ -99,6 +99,8 @@ struct T3Request: Codable, Equatable, Identifiable, Sendable {
         var reason: String?
     }
     var id: String
+    /// The machine the action runs on; older requests may lack it, and are then matched by label.
+    var machineId: String?
     var machineLabel: String
     var action: Action
     var summary: String
@@ -127,6 +129,8 @@ struct T3Request: Codable, Equatable, Identifiable, Sendable {
     /// The words that would be sent, if any.
     var quoted: String? { action.kind == "stop" ? action.reason : action.message }
     var place: String { [machineLabel, action.project, action.branch].compactMap { $0 }.joined(separator: " · ") }
+    /// Runs on `machine`.
+    func runs(on machine: T3Machine) -> Bool { machineId.map { $0 == machine.id } ?? (machineLabel == machine.label) }
 }
 
 /// Questions an agent is waiting on; answers are keyed by question ID.
@@ -153,7 +157,9 @@ enum T3Date {
 
 /// The owner's T3 Code machines and their recent threads. The last overview is kept on the phone, so Work shows it at once.
 @MainActor @Observable
-final class T3CodeModel {
+final class T3CodeModel: PairingScoped {
+    func pairingEnded() { clear() }
+
     private(set) var machines: [T3Machine] = []
     private(set) var loading = false
     private(set) var problem: String?
@@ -168,21 +174,26 @@ final class T3CodeModel {
     var needsYou: Int { pendingRequests.count + waitingThreads.count }
 
     struct Requests: Decodable { var requests: [T3Request] }
-    func loadRequests(_ store: CompanionStore) async {
+    /// False when the list could not be read; the last one stays.
+    @discardableResult func loadRequests(_ store: CompanionStore) async -> Bool {
         guard let transport = store.chatTransport,
               let data = try? await transport.send(path: "/api/device/t3/requests", method: "GET", body: nil),
-              let list = try? JSONDecoder().decode(Requests.self, from: data) else { return }
+              let list = try? JSONDecoder().decode(Requests.self, from: data) else { return false }
         if list.requests != requests { requests = list.requests }
+        return true
     }
     func request(_ id: String) -> T3Request? { requests.first { $0.id == id } }
 
-    /// Approves or declines an action Umpi asked about; the card then shows what became of it.
-    @discardableResult func decide(_ store: CompanionStore, _ id: String, approve: Bool) async -> String? {
-        guard let transport = store.chatTransport else { return nil }
+    /// Approves or declines an action Umpi asked about; the card then shows what became of it. Throws when the answer
+    /// did not reach the coordinator; the request then stays as it was.
+    @discardableResult func decide(_ store: CompanionStore, _ id: String, approve: Bool) async throws -> String? {
+        guard let transport = store.chatTransport else { throw CompanionClientError.invalidServer }
         struct Answer: Decodable { var text: String }
-        let reply = try? await transport.send(path: "/api/device/t3/requests/\(id)/\(approve ? "approve" : "decline")", method: "POST", body: Data("{}".utf8))
+        let reply: Data
+        do { reply = try await transport.send(path: "/api/device/t3/requests/\(id)/\(approve ? "approve" : "decline")", method: "POST", body: Data("{}".utf8)) }
+        catch { await loadRequests(store); throw error }
         await loadRequests(store)
-        return reply.flatMap { try? JSONDecoder().decode(Answer.self, from: $0) }?.text
+        return try? JSONDecoder().decode(Answer.self, from: reply).text
     }
 
     struct Questions: Decodable { var requests: [T3QuestionSet] }
@@ -201,8 +212,10 @@ final class T3CodeModel {
         _ = try await transport.send(path: "/api/device/t3/act", method: "POST",
                                      body: JSONEncoder().encode(Body(machine: machine, requestId: UUID().uuidString, threadId: thread, question: question, answers: answers)))
     }
-    enum AnswerValue: Encodable, Sendable {
+    enum AnswerValue: Encodable, Equatable, Sendable {
         case one(String), many([String])
+        /// The answer as the owner reads it.
+        var text: String { switch self { case .one(let value): value; case .many(let values): values.joined(separator: ", ") } }
         func encode(to encoder: Encoder) throws {
             var container = encoder.singleValueContainer()
             switch self { case .one(let value): try container.encode(value); case .many(let values): try container.encode(values) }
@@ -263,12 +276,21 @@ final class T3CodeModel {
         return page
     }
 
-    func remove(_ store: CompanionStore, _ machine: T3Machine) async {
-        guard let transport = store.chatTransport else { return }
+    /// Removes the machine on the coordinator, then here; when the coordinator refuses, it stays and the error is thrown.
+    func remove(_ store: CompanionStore, _ machine: T3Machine) async throws {
+        guard let transport = store.chatTransport else { throw CompanionClientError.invalidServer }
         // A cloud machine is deleted with its saved state; a machine of the owner's is only forgotten.
-        _ = try? await transport.send(path: machine.cloud ? "/api/device/cloud/\(machine.id)" : "/api/device/t3/machines/\(machine.id)", method: "DELETE", body: nil)
+        _ = try await transport.send(path: machine.cloud ? "/api/device/cloud/\(machine.id)" : "/api/device/t3/machines/\(machine.id)", method: "DELETE", body: nil)
         machines.removeAll { $0.id == machine.id }
         T3CodeModel.save(machines)
+    }
+
+    /// Forgets everything shown, when this device is disconnected.
+    func clear() {
+        machines = []
+        requests = []
+        problem = nil
+        T3CodeModel.clearSaved()
     }
 
     /// The owner's own action on a thread: send a message or stop it. It runs at once.

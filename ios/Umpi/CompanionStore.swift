@@ -1,6 +1,16 @@
 import CryptoKit
 import Foundation
 import Observation
+import UserNotifications
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
+
+/// A model that keeps this pairing's data in memory (the chat, T3 Code machines). A disconnect tells each one, so
+/// nothing of the old pairing stays and its connections close at once.
+@MainActor protocol PairingScoped: AnyObject {
+    func pairingEnded()
+}
 
 @MainActor @Observable
 final class CompanionStore {
@@ -160,6 +170,10 @@ final class CompanionStore {
         request.setValue("Bearer \(credentials.token)", forHTTPHeaderField: "Authorization")
         return request
     }
+
+    /// Models told when the pairing ends; held weakly.
+    @ObservationIgnored private let scoped = NSHashTable<AnyObject>.weakObjects()
+    func register(_ model: some PairingScoped) { scoped.add(model) }
 
     @ObservationIgnored private var reportedKnocks: String?
     /// Sets the phone's knocks from the latest reminders and tells the coordinator which are set, when that changed.
@@ -463,10 +477,32 @@ final class CompanionStore {
         savedSnapshotVersion = nil
         do { try persistence?.clear(); storageReady = true }
         catch { storageReady = false; report("Disconnected, but local storage could not be removed.") }
+        clearPairingData()
         statusMessage = "Disconnected"
         if let oldClient {
             do { _ = try await oldClient.send(path: "/api/device/session", method: "DELETE", body: nil) }
             catch { report("Disconnected locally. Server revocation was not confirmed; revoke this device from the trusted control interface.") }
+        }
+    }
+
+    /// What this device kept of the pairing outside the store's own state: the widget's copy, speech words, memory
+    /// reviews, messages sent in this session, the knocks set here, and the models that hold the chat and T3 Code.
+    private func clearPairingData() {
+        sentMessages = []
+        reportedKnocks = nil
+        WidgetContent.clear()
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
+        SpeechWords.shared.clear()
+        MemoryReviewModel.shared.clear()
+        for case let model as PairingScoped in scoped.allObjects { model.pairingEnded() }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let pending = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix(KnockScheduler.prefix) }
+            center.removePendingNotificationRequests(withIdentifiers: pending)
+            let delivered = await center.deliveredNotifications().map(\.request.identifier).filter { $0.hasPrefix(KnockScheduler.prefix) }
+            center.removeDeliveredNotifications(withIdentifiers: delivered)
         }
     }
 
@@ -728,12 +764,19 @@ final class CompanionStore {
     }
 
     private func flushOutbox() async {
-        guard !isFlushing, let client, state.snapshot != nil, !Task.isCancelled else { return }
+        guard !isFlushing, let client, !Task.isCancelled else { return }
         isFlushing = true
         let generation = sessionGeneration
         defer { if generation == sessionGeneration { isFlushing = false; sendingID = nil } }
         var attempted: Set<String> = []
-        while let entry = state.outbox.first(where: { $0.status == "queued" && !attempted.contains($0.id) }) {
+        // Chat messages need none of the coordinator's state, so they go before the first read of it has arrived;
+        // the other changes wait for it.
+        func ready(_ entry: OutboxEntry) -> Bool {
+            if state.snapshot != nil { return true }
+            if case .message = entry.payload { return true }
+            return false
+        }
+        while let entry = state.outbox.first(where: { $0.status == "queued" && !attempted.contains($0.id) && ready($0) }) {
             guard !Task.isCancelled, generation == sessionGeneration else { return }
             sendingID = entry.id
             attempted.insert(entry.id)
@@ -787,9 +830,10 @@ final class CompanionStore {
                     let body = Body(id: message.id, text: message.text.isEmpty ? nil : message.text, sentAt: message.sentAt, voice: message.voice,
                                     images: attachment?.images, file: attachment?.file, context: message.context, media: message.media)
                     let data = try await client.send(path: "/api/device/messages", method: "POST", body: encoder.encode(body))
-                    AttachmentFiles.remove(message.id)
                     guard generation == sessionGeneration else { return }
                     let operation = try decoder.decode(Operation.self, from: data)
+                    // Only an accepted message gives up its attachment; a reply that cannot be read keeps it for a retry.
+                    AttachmentFiles.remove(message.id)
                     // The preview now belongs to the conversation entry of this operation.
                     LocalMedia.rename(from: message.id, to: operation.id)
                     sentMessages.append(SentMessage(message: message, operationID: operation.id, at: Date()))
@@ -863,7 +907,11 @@ final class CompanionStore {
                     }
                     markEntry(entry.id, status: "conflict", error: message)
                     stopWaitingRuns(entry.id, status: "conflict", message: message)
-                    report("A queued change conflicts with newer server state. Your local input is retained.")
+                    if case .mutation = entry.payload {
+                        report("A queued change conflicts with newer server state. Your local input is retained.")
+                    } else {
+                        report("A queued request no longer applies: the coordinator's state changed. Review it in Queued changes.")
+                    }
                     guard persist() else { return }
                     continue
                 }

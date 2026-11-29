@@ -14,30 +14,32 @@ final class KnockScheduler {
     static let maxReminders = 18
     static let repeatInterval: TimeInterval = 180
 
-    static func registerCategory() {
+    /// T3 Code actions Umpi decided on carry Approve and Decline; Approve asks for Face ID or the passcode first.
+    nonisolated static let approvalCategory = "UMPI_APPROVAL"
+    enum ApprovalAction: String { case approve = "APPROVAL_APPROVE", decline = "APPROVAL_DECLINE" }
+
+    /// Knocks' Done, Snooze 10 min, and Later.
+    static var knockCategory: UNNotificationCategory {
         let actions = [
             UNNotificationAction(identifier: Action.done.rawValue, title: "Done", options: [], icon: UNNotificationActionIcon(systemImageName: "checkmark")),
             UNNotificationAction(identifier: Action.snooze.rawValue, title: "Snooze 10 min", options: [], icon: UNNotificationActionIcon(systemImageName: "clock")),
             UNNotificationAction(identifier: Action.later.rawValue, title: "Later", options: [], icon: UNNotificationActionIcon(systemImageName: "tray")),
         ]
-        let category = UNNotificationCategory(identifier: category, actions: actions, intentIdentifiers: [], options: [.customDismissAction])
-        UNUserNotificationCenter.current().getNotificationCategories { existing in
-            UNUserNotificationCenter.current().setNotificationCategories(existing.filter { $0.identifier != KnockScheduler.category }.union([category]))
-        }
+        return UNNotificationCategory(identifier: category, actions: actions, intentIdentifiers: [], options: [.customDismissAction])
     }
 
-    /// T3 Code actions Umpi decided on carry Approve and Decline; Approve asks for Face ID or the passcode first.
-    nonisolated static let approvalCategory = "UMPI_APPROVAL"
-    enum ApprovalAction: String { case approve = "APPROVAL_APPROVE", decline = "APPROVAL_DECLINE" }
-    static func registerApprovalCategory() {
+    static var approvalNotificationCategory: UNNotificationCategory {
         let actions = [
             UNNotificationAction(identifier: ApprovalAction.approve.rawValue, title: "Approve", options: [.authenticationRequired], icon: UNNotificationActionIcon(systemImageName: "checkmark")),
             UNNotificationAction(identifier: ApprovalAction.decline.rawValue, title: "Decline", options: [], icon: UNNotificationActionIcon(systemImageName: "xmark")),
         ]
-        let category = UNNotificationCategory(identifier: approvalCategory, actions: actions, intentIdentifiers: [], options: [])
-        UNUserNotificationCenter.current().getNotificationCategories { existing in
-            UNUserNotificationCenter.current().setNotificationCategories(existing.filter { $0.identifier != KnockScheduler.approvalCategory }.union([category]))
-        }
+        return UNNotificationCategory(identifier: approvalCategory, actions: actions, intentIdentifiers: [], options: [])
+    }
+
+    /// Umpi's notification categories, set in one call: two separate read-and-replace calls can each read the old set
+    /// and one of them then removes the other's category.
+    static func registerCategories() {
+        UNUserNotificationCenter.current().setNotificationCategories([knockCategory, approvalNotificationCategory])
     }
 
     static func identifier(_ reminder: Reminder, _ attempt: Int) -> String { "\(prefix)\(reminder.id).\(reminder.version).\(attempt)" }

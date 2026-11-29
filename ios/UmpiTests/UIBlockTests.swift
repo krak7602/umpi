@@ -66,3 +66,35 @@ final class UIBlockTests: XCTestCase {
         XCTAssertEqual(again, block)
     }
 }
+
+/// Blocks are written by the model: their links may only open web pages over HTTPS.
+final class UILinkTests: XCTestCase {
+    func testBlocksOpenOnlyHTTPSPages() {
+        XCTAssertEqual(UILinks.url("https://tickets.example/coast")?.absoluteString, "https://tickets.example/coast")
+        XCTAssertEqual(UILinks.url("HTTPS://tickets.example")?.host, "tickets.example")
+        for refused in ["http://tickets.example", "mailto:someone@example.org", "javascript:alert(1)", "file:///etc/hosts",
+                        "otherapp://pay?amount=5", "https://", "tickets.example", ""] {
+            XCTAssertNil(UILinks.url(refused), refused)
+        }
+        XCTAssertNil(UILinks.url(nil))
+    }
+}
+
+/// What the widgets show; every title here is invented.
+final class WidgetContentTests: XCTestCase {
+    func testItemIdentitiesKeepTheirFieldsApart() {
+        let first = WidgetContent.Item(title: "ab", detail: "c")
+        let second = WidgetContent.Item(title: "a", detail: "bc")
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertNotEqual(WidgetContent.Item(title: "Water the ferns", link: "today").id, WidgetContent.Item(title: "Water the ferns", link: "work").id)
+    }
+
+    func testALinkThatIsNoURLOpensToday() {
+        XCTAssertEqual(WidgetContent.url(nil), WidgetContent.home)
+        XCTAssertEqual(WidgetContent.url(""), WidgetContent.home)
+        XCTAssertEqual(WidgetContent.url("work").absoluteString, "umpi://work")
+        XCTAssertEqual(WidgetContent.url("not a link"), WidgetContent.home, "a link with spaces does not crash the widget")
+        XCTAssertEqual(WidgetContent.home.absoluteString, "umpi://today")
+        XCTAssertEqual(WidgetAction.list(["voice"]).first?.url.absoluteString, "umpi://voice")
+    }
+}

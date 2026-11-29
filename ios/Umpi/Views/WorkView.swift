@@ -24,7 +24,7 @@ struct WorkView: View {
         Array(threads.filter { !$0.thread.active && !$0.thread.settled }.sorted { ($0.thread.updated ?? .distantPast) > ($1.thread.updated ?? .distantPast) }.prefix(5))
     }
     private var pendingRequests: [T3Request] {
-        t3.pendingRequests.filter { request in machineFilter == nil || t3.machines.first { $0.id == machineFilter }?.label == request.machineLabel }
+        t3.pendingRequests.filter { request in machineFilter == nil || t3.machines.first { $0.id == machineFilter }.map(request.runs(on:)) == true }
     }
     private var memoryReviews: [MemoryReview] { MemoryReviewModel.shared.pending }
     private var nothingWaiting: Bool { waitingJobs.isEmpty && openQuestions.isEmpty && effects.pendingReview.isEmpty && waitingThreads.isEmpty && pendingRequests.isEmpty && memoryReviews.isEmpty }
@@ -55,7 +55,7 @@ struct WorkView: View {
                         }
                     }
                     ForEach(effects.pendingReview) { action in
-                        NavigationLink { DeviceActionReviewView(action: action) } label: { WorkRow(symbol: "iphone", tint: .orange, title: action.capability, detail: "Review on this phone") }
+                        NavigationLink { DeviceActionReviewView(action: action) } label: { WorkRow(symbol: "iphone", tint: .orange, title: action.capability, detail: "Review on this \(ThisDevice.noun)") }
                     }
                     ForEach(waitingJobs) { job in
                         NavigationLink { JobDetailView(jobID: job.id) } label: { WorkRow(symbol: "terminal", tint: .orange, title: job.command, detail: "Command for your Mac", mono: true) }
@@ -96,13 +96,14 @@ struct WorkView: View {
             }
             Section {
                 NavigationLink { WorkflowListView() } label: { Label("Workflows", systemImage: "list.bullet.rectangle") }
+                    .accessibilityIdentifier("work.workflows")
                 NavigationLink { ActivityListView() } label: { Label("All activity", systemImage: "clock") }
             }
         }
         .softScrollEdges()
         .readableWidth()
         .refreshable { await reload() }
-        .onAppear { Task { async let threads: Void = t3.loadThreads(store); async let requests: Void = t3.loadRequests(store); async let memory: Void = MemoryReviewModel.shared.load(store); _ = await (threads, requests, memory) } }
+        .onAppear { Task { async let threads: Void = t3.loadThreads(store); async let requests = t3.loadRequests(store); async let memory = MemoryReviewModel.shared.load(store); _ = await (threads, requests, memory) } }
         .navigationTitle("Work")
         .navigationBarTitleDisplayMode(.inline)
         #if os(macOS)
@@ -129,8 +130,8 @@ struct WorkView: View {
     }
 
     private func reload() async {
-        async let sync: Void = store.synchronize(); async let threads: Void = t3.loadThreads(store); async let requests: Void = t3.loadRequests(store)
-        async let memory: Void = MemoryReviewModel.shared.load(store)
+        async let sync: Void = store.synchronize(); async let threads: Void = t3.loadThreads(store); async let requests = t3.loadRequests(store)
+        async let memory = MemoryReviewModel.shared.load(store)
         _ = await (sync, threads, requests, memory)
     }
 
@@ -182,21 +183,37 @@ struct T3RequestView: View {
     @Environment(T3CodeModel.self) private var t3
     @Environment(\.dismiss) private var dismiss
     let id: String
+    /// Nil while the list is being read; then whether it could be read.
+    @State private var loaded: Bool?
     var body: some View {
         ScrollView {
             if let request = t3.request(id) {
                 T3ApprovalCard(request: request) { approve in
-                    Task { await t3.decide(store, id, approve: approve) }
+                    _ = try await t3.decide(store, id, approve: approve)
                 }
                 .padding(20)
-            } else {
+            } else if loaded == nil {
                 ProgressView().padding(.top, 80)
+            } else {
+                ContentUnavailableView {
+                    Label(loaded == true ? "No longer here" : "Couldn't load", systemImage: loaded == true ? "tray" : "exclamationmark.triangle")
+                } description: {
+                    Text(loaded == true ? "This approval was removed or is too old to list." : "The approval could not be read. Check the connection and try again.")
+                } actions: {
+                    if loaded == false { Button("Try again") { Task { await load() } } }
+                }
+                .padding(.top, 40)
             }
         }
         .readableWidth()
         .navigationTitle("Approval")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await t3.loadRequests(store) }
+        .task { await load() }
+    }
+
+    private func load() async {
+        loaded = nil
+        loaded = await t3.loadRequests(store)
     }
 }
 

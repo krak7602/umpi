@@ -112,13 +112,14 @@ struct VoiceModeView: View {
             if phase == .background {
                 #if os(iOS)
                 // Words said just before leaving are still sent; iOS gives a few seconds to do it.
-                let task = UIApplication.shared.beginBackgroundTask(withName: "voice leaving")
-                Task { await conversation.leaving(); UIApplication.shared.endBackgroundTask(task) }
+                let task = BackgroundWork("voice leaving")
+                Task { await conversation.leaving(); task.end() }
                 #else
                 Task { await conversation.leaving() }
                 #endif
             }
-            else if phase == .active { conversation.returnedToApp(); Task { await conversation.start(store) } }
+            // With voice settings open, voice mode stays paused; closing them starts it again.
+            else if phase == .active, !showSettings { conversation.returnedToApp(); Task { await conversation.start(store) } }
         }
         // Voice settings pause voice mode, so samples play as plain speech without the microphone or echo
         // cancellation running underneath.

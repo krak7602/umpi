@@ -55,10 +55,10 @@ enum VoiceModelWarmup {
         #if os(iOS)
         if #available(iOS 26.0, *), submitInBackground(kokoro: kokoro, phonon: phonon, markBuild: markBuild) { return }
         // Earlier systems: about 30 s after leaving the app, then it continues the next time.
-        let background = UIApplication.shared.beginBackgroundTask(withName: "voice models")
+        let background = BackgroundWork("voice models")
         Task {
             await work(kokoro: kokoro, phonon: phonon, markBuild: markBuild, report: nil)
-            UIApplication.shared.endBackgroundTask(background)
+            background.end()
         }
         #else
         Task { await work(kokoro: kokoro, phonon: phonon, markBuild: markBuild, report: nil) }
@@ -182,6 +182,8 @@ enum VoiceModelWarmup {
             MainActor.assumeIsolated {
                 let total: Int64 = 100_000
                 task.progress.totalUnitCount = total
+                // The work finishing and iOS stopping it can both complete the task; only the first does.
+                let completion = Once()
                 let job = Task {
                     let ready = await work(kokoro: kokoro, phonon: phonon, markBuild: markBuild) { fraction, detail in
                         // Moves on every tick, even when the estimate has nothing new to show.
@@ -189,6 +191,7 @@ enum VoiceModelWarmup {
                         task.progress.completedUnitCount = units
                         task.updateTitle("Preparing voice models", subtitle: detail)
                     }
+                    guard completion.claim() else { return }
                     task.progress.completedUnitCount = total
                     task.setTaskCompleted(success: ready)
                 }
@@ -202,6 +205,7 @@ enum VoiceModelWarmup {
                                         fraction * 100, Date().timeIntervalSince(started), conditions()))
                     }
                     job.cancel()
+                    if completion.claim() { task.setTaskCompleted(success: false) }
                 }
             }
         }

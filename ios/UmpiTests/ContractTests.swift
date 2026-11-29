@@ -114,6 +114,14 @@ final class ContractTests: XCTestCase {
         XCTAssertEqual(request.headline, "Message “Add raised bed layout”")
         XCTAssertEqual(request.quoted, "Use 90 cm beds.")
         XCTAssertNotNil(request.expires)
+        XCTAssertEqual(request.machineId, "cloud-bench")
+        let bench = T3Machine(id: "cloud-bench", label: "Bench", host: "", status: "connected", addedAt: "")
+        let namesake = T3Machine(id: "laptop", label: "Bench", host: "", status: "connected", addedAt: "")
+        XCTAssertTrue(request.runs(on: bench))
+        XCTAssertFalse(request.runs(on: namesake), "a machine with the same name is another machine")
+        var older = request
+        older.machineId = nil
+        XCTAssertTrue(older.runs(on: namesake), "a request without a machine ID is matched by name")
     }
 
     func testMemoryReviewsDecode() throws {

@@ -73,6 +73,15 @@ struct UIProps: Equatable, Sendable {
     var tone: Color? { text("tone").flatMap(UITone.color) }
 }
 
+/// Where a block may send the owner: web pages over HTTPS only. A block is written by the model, so it cannot open
+/// another app's scheme, a file, or plain HTTP.
+enum UILinks {
+    static func url(_ address: String?) -> URL? {
+        guard let address, let url = URL(string: address), url.scheme?.lowercased() == "https", url.host?.isEmpty == false else { return nil }
+        return url
+    }
+}
+
 enum UITone {
     /// The colour of a tone name; nil for a name this build does not know, so the default colour stays.
     static func color(_ name: String) -> Color? {
@@ -159,7 +168,7 @@ struct UIComponent: View {
                 UIFlow(spacing: max(gap, 6), alignment: node.text("align")) { UIChildren.each(node.children) }
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                let alignment: VerticalAlignment = switch node.text("align") { case "start": .top; case "end": .bottom; default: .firstTextBaseline }
+                let alignment: VerticalAlignment = switch node.text("align") { case "start": .top; case "center": .center; case "end": .bottom; default: .firstTextBaseline }
                 HStack(alignment: alignment, spacing: gap) {
                     ForEach(Array(node.children.enumerated()), id: \.offset) { _, child in
                         // An icon or a badge keeps its size; text takes the rest of the line and wraps there.
@@ -193,7 +202,9 @@ struct UIComponent: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        // A tone tints the whole card, with or without an icon.
+        .background(node.tone.map { AnyShapeStyle($0.opacity(0.12)) } ?? AnyShapeStyle(Color(.secondarySystemBackground)),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var text: some View {
@@ -318,7 +329,7 @@ struct UIComponent: View {
     }
 
     @ViewBuilder private var link: some View {
-        if let address = node.text("url"), let url = URL(string: address) {
+        if let address = node.text("url"), let url = UILinks.url(address) {
             Link(destination: url) { Label(node.text("label") ?? address, systemImage: "arrow.up.right").font(.subheadline) }
         }
     }
@@ -537,7 +548,7 @@ private struct UIButton: View {
         let button = Button(role: style == "destructive" ? .destructive : nil) {
             switch action {
             case "send": send?(label); done = true
-            case "open": if let address = node.text("url"), let url = URL(string: address) { openURL(url) }
+            case "open": if let url = UILinks.url(node.text("url")) { openURL(url) }
             case "copy": if let text = node.text("text") { copy(text); done = true }
             default: break
             }

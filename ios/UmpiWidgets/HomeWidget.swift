@@ -46,7 +46,7 @@ struct HomeWidgetView: View {
                 .widgetURL(first.url).accessibilityLabel(first.label)
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(items.prefix(2)) { item in Label(item.title, systemImage: item.symbol ?? "circle").font(.caption).lineLimit(1) }
+                ForEach(Array(items.prefix(2).enumerated()), id: \.offset) { _, item in Label(item.title, systemImage: item.symbol ?? "circle").font(.caption).lineLimit(1) }
                 if items.isEmpty { Text("Nothing next").font(.caption) }
             }
             .widgetURL(WidgetContent.url("today"))
@@ -66,7 +66,7 @@ struct HomeWidgetView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(entry.content?.source == "umpi" ? "From Umpi" : "Next").font(.caption.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
                 if items.isEmpty { Text("Nothing next.").font(.subheadline).foregroundStyle(.secondary) }
-                ForEach(items.prefix(6)) { item in
+                ForEach(Array(items.prefix(6).enumerated()), id: \.offset) { _, item in
                     Link(destination: WidgetContent.url(item.link)) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Image(systemName: item.symbol ?? "circle").foregroundStyle(.tint).frame(width: 18)

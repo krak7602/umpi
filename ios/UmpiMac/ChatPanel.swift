@@ -174,7 +174,8 @@ struct ChatPanelView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         // The header takes the hidden title bar's place.
         .ignoresSafeArea(.container, edges: .top)
-        .environment(\.openVoiceMode) { state.mode = .voice }
+        // One voice conversation at a time: voice mode in the panel ends the main window's.
+        .environment(\.openVoiceMode) { app.mainTalking = false; state.mode = .voice }
         .frame(minWidth: ChatPanel.smallest.width, minHeight: ChatPanel.smallest.height)
         .background(Color(nsColor: .windowBackgroundColor))
     }

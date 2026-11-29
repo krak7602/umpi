@@ -84,6 +84,16 @@ import Observation
         apply()
     }
 
+    /// Forgets the list and its saved copy, when this device is disconnected.
+    func clear() {
+        words = []
+        version = 0
+        problem = nil
+        UserDefaults.standard.removeObject(forKey: Self.wordsKey)
+        UserDefaults.standard.removeObject(forKey: Self.versionKey)
+        apply()
+    }
+
     /// Gives the words to Phonon-2 when it is in use.
     private func apply() {
         let words = words

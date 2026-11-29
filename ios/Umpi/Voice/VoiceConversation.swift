@@ -65,6 +65,8 @@ final class VoiceConversation {
     private var finalTurn = 0
     /// Watches a reply that is expected, so voice mode does not wait for ever when its frames stop.
     private var replyWatch: Task<Void, Never>?
+    /// Counts departures and returns: a departure still sending words when the owner came back does not stop voice mode.
+    private var presence = 0
 
     private final class Reply {
         let id: String
@@ -113,7 +115,8 @@ final class VoiceConversation {
     static var active = false
 
     func start(_ store: CompanionStore) async {
-        guard !started else { return }
+        // Already on, maybe still leaving: a departure that is sending words sees the owner is back and does not stop.
+        guard !started else { presence += 1; return }
         started = true
         Self.active = true
         self.store = store
@@ -136,7 +139,15 @@ final class VoiceConversation {
         started = false
         Self.active = false
         carried = nil
-        finalWaiter?.cancel(); transcribing = false
+        limitParts = 0
+        finalWaiter?.cancel(); finalWaiter = nil; transcribing = false
+        hearingWatch?.cancel(); hearingWatch = nil
+        carryWait?.cancel(); carryWait = nil
+        replyWatch?.cancel(); replyWatch = nil
+        turnAudio = nil
+        words = ""
+        interrupted = nil
+        early.removeAll()
         socketTask?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         speaker.stop()
@@ -154,6 +165,8 @@ final class VoiceConversation {
     /// sent is answered on the coordinator as usual.
     func leaving() async {
         guard started else { return }
+        presence += 1
+        let departure = presence
         if phase == .hearing || finalWaiter != nil || carried != nil {
             finalWaiter?.cancel(); finalWaiter = nil; transcribing = false; carryWait?.cancel()
             // Still taking the recognizer's words for this turn.
@@ -169,6 +182,11 @@ final class VoiceConversation {
                 voiceLog("left the app mid-turn; sending what was heard through the outbox")
                 await store.sendChat(text: text, voice: true, context: Self.leftNote, media: MediaInfo(kind: "voice"))
             }
+        }
+        // The owner came back while the words were being sent: voice mode goes on listening instead of stopping.
+        guard departure == presence else {
+            if started { audio.ensureRunning(); listen() }
+            return
         }
         stop()
     }
@@ -201,7 +219,11 @@ final class VoiceConversation {
         if settings.usesPhonon, PhononTranscriber.downloaded { Task { try? await PhononTranscriber.shared.prepare() } }
     }
 
-    func returnedToApp() { if started { audio.ensureRunning() } }
+    func returnedToApp() {
+        guard started else { return }
+        presence += 1
+        audio.ensureRunning()
+    }
 
     private func listen() {
         carried = nil
@@ -344,14 +366,9 @@ final class VoiceConversation {
         if settings.usesPhonon, let turnAudio {
             transcribing = true
             finalWaiter = Task { [weak self] in
-                let text = await withTaskGroup(of: String?.self) { group in
-                    group.addTask { await PhononTranscriber.shared.transcribe(turnAudio) }
-                    // Long turns take longer to write out: about 1.3 s for a minute on an iPhone 13.
-                    group.addTask { try? await Task.sleep(for: .seconds(4 + turnAudio.seconds * 0.05)); return nil }
-                    let first = await group.next() ?? nil
-                    group.cancelAll()
-                    return first
-                }
+                // Long turns take longer to write out: about 1.3 s for a minute on an iPhone 13. A task group would wait
+                // for a slow transcription to end even after the time is up; this does not wait for it.
+                let text = await Self.transcribe(turnAudio, within: Self.phononLimit(turnAudio.seconds))
                 guard let self, !Task.isCancelled else { return }
                 self.transcribing = false
                 self.finalWaiter = nil
@@ -367,6 +384,19 @@ final class VoiceConversation {
             self.finalWaiter = nil
             self.send()
         }
+    }
+
+    /// How long Phonon-2 may take to write out a turn of `seconds` before the recognizer's words are sent instead.
+    nonisolated static func phononLimit(_ seconds: Double) -> Double { 4 + seconds * 0.05 }
+
+    /// Phonon-2's words for the turn, or nil when it gives none within `seconds`.
+    nonisolated static func transcribe(_ audio: TurnAudio, within seconds: Double) async -> String? {
+        await firstOf(seconds: seconds) { await PhononTranscriber.shared.transcribe(audio) } ?? nil
+    }
+
+    /// `work`'s result, or nil (outer) when it takes longer than `seconds`. Returns at the limit without waiting for it.
+    nonisolated static func firstOf<T: Sendable>(seconds: Double, _ work: @escaping @Sendable () async -> T) async -> T? {
+        await PhononTranscriber.firstOf(seconds: seconds, work)
     }
 
     #if DEBUG
@@ -402,11 +432,11 @@ final class VoiceConversation {
         cutWhileSending = false
         // A few seconds from iOS to finish sending if the owner leaves the app right now.
         #if os(iOS)
-        let background = UIApplication.shared.beginBackgroundTask(withName: "voice message")
+        let background = BackgroundWork("voice message")
         #endif
         Task {
             #if os(iOS)
-            defer { sending = false; UIApplication.shared.endBackgroundTask(background) }
+            defer { sending = false; background.end() }
             #else
             defer { sending = false }
             #endif
@@ -464,7 +494,9 @@ final class VoiceConversation {
             reply.done = true
             reply.pendingText += reply.filter.feed("", end: true)
             flush(reply, all: true)
-            if !reply.spokeAnything { Task { await speakFromChat(reply) } }
+            // Nothing spoken because the reply was all for the chat (inside <chat>): it is not read aloud from the chat.
+            if !reply.spokeAnything, reply.filter.sawShown { showsInChat = true; finishReply() }
+            else if !reply.spokeAnything { Task { await speakFromChat(reply) } }
             else if !speaker.isBusy { finishReply() }
         }
     }

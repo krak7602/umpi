@@ -31,6 +31,13 @@ final class HotKeys {
         }, 1, &pressed, context, &handler)
     }
 
+    /// The handler gets this object unretained: both it and the registered keys go with it.
+    isolated deinit {
+        references.values.forEach { UnregisterEventHotKey($0) }
+        references.removeAll()
+        if let handler { RemoveEventHandler(handler) }
+    }
+
     /// Registers the saved shortcuts. Returns the actions whose shortcut the system refused, such as one already taken.
     @discardableResult func registerSaved() -> [ShortcutSettings.Action] {
         ShortcutSettings.Action.allCases.filter { !register(ShortcutSettings.shortcut(for: $0), for: $0) }

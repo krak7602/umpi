@@ -16,6 +16,9 @@ struct SettingsView: View {
     @State private var testAlert: String?
     @State private var widgetActions: [String] = WidgetAction.defaults
     @State private var notifyVersion = 1
+    /// Why the last change did not save; its picker shows the saved choice again.
+    @State private var notifyProblem: String?
+    @State private var widgetProblem: String?
 
     private func status(_ id: String) -> String? { effects.descriptors.first { $0.id == id }?.status }
     private var notificationsAllowed: Bool { status("notification.schedule") == "available" }
@@ -59,6 +62,7 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.alarmPermission")
                 if let error = effects.errorMessage { Label(error, systemImage: "exclamationmark.triangle") }
+                if let notifyProblem { Label(notifyProblem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
             } header: { Text("Alerts") } footer: {
                 Text("Reminders knock on this phone, even offline. Switch Umpi's messages to this app once a test alert has arrived; Telegram then stays as a silent record.")
             }
@@ -71,6 +75,7 @@ struct SettingsView: View {
                         ForEach(WidgetAction.all) { action in Label(action.label, systemImage: action.symbol).tag(action.id) }
                     }
                 }
+                if let widgetProblem { Label(widgetProblem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
             } header: { Text("Widget") } footer: {
                 Text("The small widget shows the first button; medium and large show all of them. Umpi can change these too when you ask.")
             }
@@ -153,9 +158,17 @@ struct SettingsView: View {
         if value.isEmpty { if next.indices.contains(slot) { next.remove(at: slot) } }
         else if next.indices.contains(slot) { next[slot] = value } else { next.append(value) }
         var seen = Set<String>(); next = next.filter { seen.insert($0).inserted }
-        guard !next.isEmpty, let transport = store.chatTransport else { return }
+        guard !next.isEmpty else { widgetProblem = "The widget needs at least one button."; return }
+        guard let transport = store.chatTransport else { widgetProblem = "This \(ThisDevice.noun) is not paired."; return }
         struct Change: Encodable { var actions: [String] }
-        guard (try? await transport.send(path: "/api/device/widget/actions", method: "PUT", body: JSONEncoder().encode(Change(actions: next)))) != nil else { await loadWidget(); return }
+        do {
+            _ = try await transport.send(path: "/api/device/widget/actions", method: "PUT", body: JSONEncoder().encode(Change(actions: next)))
+        } catch {
+            widgetProblem = ((error as? LocalizedError)?.errorDescription ?? "The widget buttons did not save.")
+            await loadWidget()
+            return
+        }
+        widgetProblem = nil
         widgetActions = next
         if let data = try? await transport.send(path: "/api/device/widget", method: "GET", body: nil), let content = try? JSONDecoder().decode(WidgetContent.self, from: data) {
             content.save(); WidgetCenter.shared.reloadAllTimelines()
@@ -170,11 +183,16 @@ struct SettingsView: View {
     }
     private func setNotify(_ value: String) async {
         struct Change: Encodable { var expectedVersion: Int; var notify: String }
-        guard let transport = store.chatTransport, let body = try? JSONEncoder().encode(Change(expectedVersion: notifyVersion, notify: value)) else { return }
-        if let data = try? await transport.send(path: "/api/device/chat/settings", method: "PUT", body: body),
-           let settings = try? JSONDecoder().decode(ChatSettings.self, from: data) {
+        guard let transport = store.chatTransport else { notifyProblem = "This \(ThisDevice.noun) is not paired."; return }
+        do {
+            let data = try await transport.send(path: "/api/device/chat/settings", method: "PUT", body: try JSONEncoder().encode(Change(expectedVersion: notifyVersion, notify: value)))
+            let settings = try JSONDecoder().decode(ChatSettings.self, from: data)
             notify = settings.notify; notifyVersion = settings.version
-        } else { await loadNotify() }
+            notifyProblem = nil
+        } catch {
+            notifyProblem = (error as? LocalizedError)?.errorDescription ?? "Where Umpi's messages alert did not save."
+            await loadNotify()
+        }
     }
 }
 
@@ -220,7 +238,7 @@ struct PairAnotherDeviceView: View {
         code = nil; error = nil
         struct Pairing: Decodable { var code: String; var expiresAt: String }
         do {
-            guard let transport = store.chatTransport else { error = "This phone is not paired."; return }
+            guard let transport = store.chatTransport else { error = "This \(ThisDevice.noun) is not paired."; return }
             let data = try await transport.send(path: "/api/device/pairings", method: "POST", body: Data("{}".utf8))
             let pairing = try JSONDecoder().decode(Pairing.self, from: data)
             code = pairing.code

@@ -150,3 +150,30 @@ struct PlatformList<Content: View>: View {
         #endif
     }
 }
+
+/// True for the first caller only: for a completion that more than one path can reach, such as work that finishes and
+/// a system expiration, so it runs exactly once.
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool { lock.withLock { defer { claimed = true }; return !claimed } }
+}
+
+#if os(iOS)
+/// A few seconds from iOS to finish work if the owner leaves the app. iOS ends it at its limit through the expiration
+/// handler; `end()` ends it when the work finishes. Either path ends it once.
+@MainActor
+final class BackgroundWork {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+    init(_ name: String) {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [self] in end() }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
+    }
+}
+#endif

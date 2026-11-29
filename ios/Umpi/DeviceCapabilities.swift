@@ -104,7 +104,16 @@ final class DeviceCapabilities {
     @ObservationIgnored private var alarmObservation: Task<Void, Never>?
     @ObservationIgnored private var permissionObservation: Task<Void, Never>?
     @ObservationIgnored private var apnsToken: String?
-    @ObservationIgnored private var apnsEnvironment: String?
+    /// The APNs environment registrations carry. Read from the app's configuration at once, not when the push token
+    /// arrives: Live Activity tokens can be registered before it, and the coordinator refuses tokens without it.
+    @ObservationIgnored private(set) var apnsEnvironment: String? = DeviceCapabilities.configuredEnvironment(Bundle.main.object(forInfoDictionaryKey: "APNSEnvironment") as? String)
+
+    /// The coordinator's name for the configured APNs environment: Xcode's "development" is APNs' sandbox. Nil when the
+    /// app has none, or one it does not know.
+    nonisolated static func configuredEnvironment(_ configured: String?) -> String? {
+        guard let configured, ["development", "sandbox", "production"].contains(configured) else { return nil }
+        return configured == "development" ? "sandbox" : configured
+    }
 
     init(ledgerURL: URL? = nil) {
         do {
@@ -182,13 +191,12 @@ final class DeviceCapabilities {
     }
 
     func receivePushToken(_ token: Data) async {
-        guard let configured = Bundle.main.object(forInfoDictionaryKey: "APNSEnvironment") as? String,
-              ["development", "sandbox", "production"].contains(configured) else {
+        guard let environment = Self.configuredEnvironment(Bundle.main.object(forInfoDictionaryKey: "APNSEnvironment") as? String) else {
             pushStatus = "Push environment is not configured; token was not registered"
             return
         }
         apnsToken = token.map { String(format: "%02x", $0) }.joined()
-        apnsEnvironment = configured == "development" ? "sandbox" : configured
+        apnsEnvironment = environment
         pushStatus = "APNs token received; remote delivery remains best effort"
         await registerCurrentState()
     }

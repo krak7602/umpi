@@ -1,8 +1,45 @@
 import Foundation
+import JavaScriptCore
 import SwiftUI
 import UIKit
 import XCTest
 @testable import Umpi
+
+private final class ChatTestVault: CredentialVault {
+    var credentials: PairCredentials?
+    init(_ credentials: PairCredentials?) { self.credentials = credentials }
+    func load() throws -> PairCredentials? { credentials }
+    func save(_ credentials: PairCredentials) throws { self.credentials = credentials }
+    func clear() throws { credentials = nil }
+}
+
+/// Answers the chat's reads with one invented page. The first read can be held, to ask for more reads meanwhile.
+private actor ChatPageServer: CompanionTransport {
+    private(set) var paths: [String] = []
+    private var holding = false
+    private var held: CheckedContinuation<Void, Never>?
+    private var arrived: CheckedContinuation<Void, Never>?
+    private var hasArrived = false
+
+    func holdFirst() { holding = true }
+    func waitForArrival() async {
+        if hasArrived { return }
+        await withCheckedContinuation { arrived = $0 }
+    }
+    func release() { held?.resume(); held = nil }
+
+    func send(path: String, method: String, body: Data?) async throws -> Data {
+        paths.append(path)
+        if holding {
+            holding = false
+            hasArrived = true
+            arrived?.resume(); arrived = nil
+            await withCheckedContinuation { held = $0 }
+        }
+        let page = #"{"entries":[{"seq":1,"id":"e1","at":"2026-11-03T10:00:00.000Z","role":"umpi","surface":"app","kind":"reply","text":"Morning."}],"latest":1,"more":false}"#
+        return Data(page.utf8)
+    }
+}
 
 @MainActor
 final class ChatTests: XCTestCase {
@@ -99,6 +136,76 @@ final class ChatTests: XCTestCase {
         let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-03T10:01:00Z"))
         XCTAssertFalse(model.isThinking(now: now))
         XCTAssertTrue(model.isThinking(now: now, pending: 1), "a message still in the outbox counts as waiting")
+
+        // The owner's message from the app, a minute ago, with no reply yet.
+        let earlier = [entry(1, role: "owner", operation: "op-earlier"), entry(2, role: "umpi", operation: "op-earlier")]
+        model.setEntries(earlier + [entry(3, role: "owner", operation: "op-plan")])
+        XCTAssertTrue(model.isThinking(now: now))
+        // A reply to another message does not end the wait.
+        model.setEntries(earlier + [entry(3, role: "owner", operation: "op-plan"), entry(4, role: "umpi", operation: "op-other")])
+        XCTAssertTrue(model.isThinking(now: now), "only the reply to the same message ends thinking")
+        // The reply to it does.
+        model.setEntries(earlier + [entry(3, role: "owner", operation: "op-plan"), entry(4, role: "umpi", operation: "op-plan")])
+        XCTAssertFalse(model.isThinking(now: now))
+
+        // Ten minutes without a reply: no longer shown as thinking.
+        model.setEntries(earlier + [entry(3, role: "owner", operation: "op-plan")])
+        XCTAssertFalse(model.isThinking(now: now.addingTimeInterval(600)))
+        // A message from Telegram is answered there; the app does not wait on it.
+        model.setEntries(earlier + [entry(3, role: "owner", surface: "telegram", operation: "op-plan")])
+        XCTAssertFalse(model.isThinking(now: now))
+    }
+
+    func testAQuestionSetIsSentOnlyOnceEachQuestionHasAnAnswer() {
+        let set = T3QuestionSet(requestId: "q-set", questions: [
+            .init(id: "width", question: "How wide are the beds?", options: [.init(label: "90 cm")]),
+            .init(id: "path", question: "Gravel or bark paths?", options: [.init(label: "Gravel"), .init(label: "Bark")]),
+        ])
+        XCTAssertEqual(T3ThreadView.left(set, [:]), 2)
+        XCTAssertEqual(T3ThreadView.left(set, ["width": .one("90")]), 1, "one answer keeps the set open")
+        XCTAssertEqual(T3ThreadView.left(set, ["width": .one("90"), "path": .many(["Gravel", "Bark"])]), 0)
+        XCTAssertEqual(T3CodeModel.AnswerValue.many(["Gravel", "Bark"]).text, "Gravel, Bark")
+    }
+
+    func testTheFirstFrameOfANewSocketChangesNothing() {
+        let model = ChatModel()
+        model.setEntries([entry(1, role: "owner"), entry(5, role: "umpi")])
+        let same = #"{"type":"chat","latest":5}"#
+        model.socketOpened()
+        XCTAssertEqual(model.receive(socketText: same), .none, "the opening frame only says where the chat stands")
+        XCTAssertEqual(model.receive(socketText: same), .changed, "later, the same position means an entry changed")
+        model.socketOpened()
+        XCTAssertEqual(model.receive(socketText: #"{"type":"chat","latest":6}"#), .new, "an opening frame with newer entries reads them")
+        XCTAssertEqual(model.receive(socketText: same), .changed)
+    }
+
+    func testAReadAskedForDuringAnotherRunsAfterIt() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder); ChatModel.savedCopy.remove() }
+        let server = ChatPageServer()
+        let vault = ChatTestVault(PairCredentials(server: "https://companion.example", deviceID: "fixture-device", label: "Companion",
+                                                  token: String(repeating: "b", count: 64), pendingCode: nil))
+        let store = CompanionStore(directory: folder, vault: vault, transportFactory: { _, _ in server })
+        XCTAssertNotNil(store.chatTransport)
+        let model = ChatModel()
+
+        await server.holdFirst()
+        let first = Task { await model.refresh(store) }
+        await server.waitForArrival()
+        // While the first read waits for its answer, the socket asks for two more.
+        await model.refresh(store)
+        XCTAssertTrue(model.needsRefresh, "a read asked for meanwhile is kept")
+        await model.refreshAll(store)
+        XCTAssertTrue(model.needsRefreshAll)
+        await server.release()
+        await first.value
+
+        XCTAssertFalse(model.needsRefresh)
+        XCTAssertFalse(model.needsRefreshAll)
+        let paths = await server.paths
+        XCTAssertEqual(paths, ["/api/device/chat?limit=50", "/api/device/chat?limit=50"], "the kept reads run once, after the first")
+        XCTAssertEqual(model.entries.map(\.seq), [1])
     }
 }
 
@@ -160,26 +267,76 @@ final class MarkdownAddressTests: XCTestCase {
             "the list": "https://example.org/list",
         ], "a bracket the address opened belongs to it; the comma after it does not")
     }
+
+    func testMarkdownLinksOpenOnlyWebPagesAndEmail() {
+        XCTAssertEqual(MarkdownBlock.safeLink("https://example.org/list")?.absoluteString, "https://example.org/list")
+        XCTAssertEqual(MarkdownBlock.safeLink("http://example.org")?.absoluteString, "http://example.org")
+        XCTAssertEqual(MarkdownBlock.safeLink("mailto:someone@example.org")?.absoluteString, "mailto:someone@example.org")
+        for refused in ["javascript:alert(1)", "file:///etc/hosts", "tel:5550100", "otherapp://open", "https://", "example.org/no-scheme", ""] {
+            XCTAssertNil(MarkdownBlock.safeLink(refused), refused)
+        }
+        XCTAssertNil(MarkdownBlock.safeLink(nil))
+        let blocks = MarkdownBlock.parse("Open [the page](https://example.org/a) or [this](javascript:alert(1)).")
+        guard case .paragraph(let text)? = blocks.first else { return XCTFail("got \(blocks)") }
+        XCTAssertEqual(text.runs.compactMap(\.link).map(\.absoluteString), ["https://example.org/a"], "the script link stays plain text")
+    }
+}
+
+/// Diagrams are drawn in a web view from text Umpi or a note wrote.
+final class MermaidSafetyTests: XCTestCase {
+    func testDiagramTextCannotEndItsScript() throws {
+        let source = "graph TD; A[\"</script><img src=x>\"]-->B"
+        let literal = MermaidView.scriptLiteral(source)
+        XCTAssertFalse(literal.contains("<"), "no '<' reaches the page's inline script")
+        XCTAssertEqual(try JSONDecoder().decode(String.self, from: Data(literal.utf8)), source, "the script still reads the same text")
+    }
+
+    func testTheViewLoadsOnlyItsOwnPage() {
+        let bundle = URL(fileURLWithPath: "/Applications/Example.app", isDirectory: true)
+        XCTAssertTrue(MermaidView.allowsLoad(URL(string: "about:blank"), bundle: bundle))
+        XCTAssertTrue(MermaidView.allowsLoad(bundle, bundle: bundle))
+        XCTAssertTrue(MermaidView.allowsLoad(bundle.appendingPathComponent("pele.global.js"), bundle: bundle))
+        XCTAssertFalse(MermaidView.allowsLoad(URL(fileURLWithPath: "/Applications/Example.app/../Other.app/x.html"), bundle: bundle))
+        XCTAssertFalse(MermaidView.allowsLoad(URL(fileURLWithPath: "/Applications/Example.apple/x.html"), bundle: bundle))
+        XCTAssertFalse(MermaidView.allowsLoad(URL(string: "https://example.org"), bundle: bundle))
+        XCTAssertFalse(MermaidView.allowsLoad(URL(string: "data:text/html,hi"), bundle: bundle))
+        XCTAssertFalse(MermaidView.allowsLoad(nil, bundle: bundle))
+    }
+}
+
+final class PastedFileNameTests: XCTestCase {
+    func testAPastedFileKeepsOneExtensionAndOneName() {
+        let pdf = URL(fileURLWithPath: "/tmp/abc123.pdf"), bare = URL(fileURLWithPath: "/tmp/abc123")
+        XCTAssertEqual(PreparedAttachment.pastedName("Invoice", file: pdf), "Invoice.pdf")
+        XCTAssertEqual(PreparedAttachment.pastedName("Invoice.pdf", file: pdf), "Invoice.pdf", "an extension is not added twice")
+        XCTAssertEqual(PreparedAttachment.pastedName("Invoice.PDF", file: pdf), "Invoice.PDF")
+        XCTAssertEqual(PreparedAttachment.pastedName("Plan v2.1", file: pdf), "Plan v2.1.pdf", "a dot in the name is not an extension of the file")
+        XCTAssertEqual(PreparedAttachment.pastedName("Notes", file: bare), "Notes", "a file without an extension adds none")
+        XCTAssertEqual(PreparedAttachment.pastedName("trips/june", file: pdf), "trips-june.pdf", "a slash cannot make a folder")
+        XCTAssertEqual(PreparedAttachment.pastedName(nil, file: pdf), "abc123.pdf")
+        XCTAssertEqual(PreparedAttachment.pastedName("  ", file: pdf), "abc123.pdf")
+        XCTAssertEqual(PreparedAttachment.pastedName("..", file: pdf), "abc123.pdf")
+    }
 }
 
 final class ObsidianMarkdownTests: XCTestCase {
     func testCalloutsMermaidHighlightsAndWikiLinks() {
         let blocks = MarkdownBlock.parse("""
-        > [!warning] Retest in February
-        > Fast for 10–12 hours.
+        > [!warning] Repaint the shed in spring
+        > Let the boards dry for two days first.
 
         ```mermaid
         graph TD; A-->B
         ```
 
-        See ==this== and [[Health|my health note]].
+        See ==this== and [[Garden|my garden note]].
         """)
         guard blocks.count == 3 else { return XCTFail("got \(blocks)") }
         if case .callout(let kind, let title, let inner) = blocks[0] {
-            XCTAssertEqual(kind, .warning); XCTAssertEqual(title, "Retest in February"); XCTAssertEqual(inner.count, 1)
+            XCTAssertEqual(kind, .warning); XCTAssertEqual(title, "Repaint the shed in spring"); XCTAssertEqual(inner.count, 1)
         } else { XCTFail("callout") }
         XCTAssertEqual(blocks[1], .mermaid("graph TD; A-->B"))
-        if case .paragraph(let text) = blocks[2] { XCTAssertEqual(String(text.characters), "See this and my health note.") } else { XCTFail("paragraph") }
+        if case .paragraph(let text) = blocks[2] { XCTAssertEqual(String(text.characters), "See this and my garden note.") } else { XCTFail("paragraph") }
     }
 }
 
@@ -190,6 +347,18 @@ final class SyntaxHighlightTests: XCTestCase {
         XCTAssertEqual(String(text.characters), #"let x = "a & b""#)
         XCTAssertNotNil(text.runs.first?.foregroundColor, "the keyword is colored")
     }
+    func testOnlyAJavaScriptStringIsTakenAsHighlightedText() throws {
+        let context = try XCTUnwrap(JSContext())
+        XCTAssertNil(SyntaxHighlighter.string(JSValue(undefinedIn: context)), "a script error gives undefined, never the word")
+        XCTAssertNil(SyntaxHighlighter.string(JSValue(nullIn: context)))
+        XCTAssertNil(SyntaxHighlighter.string(JSValue(int32: 7, in: context)))
+        XCTAssertNil(SyntaxHighlighter.string(nil))
+        XCTAssertEqual(SyntaxHighlighter.string(JSValue(object: "<span>let</span>", in: context)), "<span>let</span>")
+        // A language highlight.js does not have: the code shows as it is.
+        let plain = SyntaxHighlighter.shared.highlight("plot twist 3", language: "no-such-language")
+        XCTAssertEqual(String(plain.characters), "plot twist 3")
+    }
+
     func testBundledHighlighterColorsSwift() {
         let text = SyntaxHighlighter.shared.highlight("let value = 42 // answer", language: "swift")
         XCTAssertEqual(String(text.characters), "let value = 42 // answer")

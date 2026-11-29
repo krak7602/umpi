@@ -87,7 +87,7 @@ final class SyntaxHighlighter: @unchecked Sendable {
         let sample = Self.sample(code)
         let result = hljs.invokeMethod("highlightAuto", withArguments: [sample])
         guard let relevance = result?.objectForKeyedSubscript("relevance")?.toInt32(), relevance >= 5 else { return nil }
-        if sample.count == code.count { return result?.objectForKeyedSubscript("value")?.toString() }
+        if sample.count == code.count { return Self.string(result?.objectForKeyedSubscript("value")) }
         // The language found in the sample colors the whole block.
         guard let found = result?.objectForKeyedSubscript("language"), found.isString, let detected = found.toString() else { return nil }
         return html(code, as: detected, hljs, context)
@@ -95,7 +95,14 @@ final class SyntaxHighlighter: @unchecked Sendable {
 
     private func html(_ code: String, as language: String, _ hljs: JSValue, _ context: JSContext) -> String? {
         let options = JSValue(object: ["language": language, "ignoreIllegals": true], in: context)!
-        return hljs.invokeMethod("highlight", withArguments: [code, options])?.objectForKeyedSubscript("value")?.toString()
+        return Self.string(hljs.invokeMethod("highlight", withArguments: [code, options])?.objectForKeyedSubscript("value"))
+    }
+
+    /// The text of a JavaScript string; nil for anything else. A script error gives `undefined`, whose `toString()`
+    /// is the word "undefined": the code then shows plain instead.
+    static func string(_ value: JSValue?) -> String? {
+        guard let value, value.isString else { return nil }
+        return value.toString()
     }
 
     /// The start of the code that detection reads: whole lines, up to `detectionSample` characters.

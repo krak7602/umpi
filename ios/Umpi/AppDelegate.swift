@@ -15,8 +15,7 @@ final class UmpiAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-        KnockScheduler.registerCategory()
-        KnockScheduler.registerApprovalCategory()
+        KnockScheduler.registerCategories()
         attach(store: store, capabilities: capabilities)
         backgroundSync.register()
         application.registerForRemoteNotifications()
@@ -26,6 +25,7 @@ final class UmpiAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
     func attach(store: CompanionStore, capabilities: DeviceCapabilities) {
         guard !attached else { return }
         attached = true
+        store.register(t3)
         capabilities.attach(store: store)
         store.configureEffects(capabilities: { [weak capabilities] in
             await capabilities?.refreshCapabilities() ?? []
@@ -120,8 +120,9 @@ final class UmpiAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
         return [.banner, .list, .sound]
     }
 
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
-                                withCompletionHandler completionHandler: @escaping () -> Void) {
+    /// iOS waits for this to return before it treats the answer as handled, so the answer is written (to the durable
+    /// outbox, or sent) first. A background task keeps the app running for it; iOS ends that task at its limit.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         // Mac command approvals live in trusted app UI only. A T3 Code action Umpi decided on can be approved from the
         // notification: Approve requires Face ID or the passcode (`.authenticationRequired`). Knock answers are
         // reminder outcomes, not approvals.
@@ -132,26 +133,31 @@ final class UmpiAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
         let version = content.userInfo["version"] as? Int
         let approvalID = (content.userInfo["approval"] as? [String: Any])?["request"] as? String
         let isApproval = content.categoryIdentifier == KnockScheduler.approvalCategory && approvalID != nil
-        // The answer is written to the durable outbox right away; sending it may finish after this returns.
-        completionHandler()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if isApproval, let approvalID, action == KnockScheduler.ApprovalAction.approve.rawValue || action == KnockScheduler.ApprovalAction.decline.rawValue {
-                // Finish the answer even if the app goes back to the background.
-                let task = UIApplication.shared.beginBackgroundTask(withName: "approval")
-                await self.t3.decide(self.store, approvalID, approve: action == KnockScheduler.ApprovalAction.approve.rawValue)
-                UIApplication.shared.endBackgroundTask(task)
-            } else if isKnock, let reminderID, let version {
-                switch action {
-                case KnockScheduler.Action.done.rawValue: await self.store.answerKnock(id: reminderID, version: version, action: "done")
-                case KnockScheduler.Action.snooze.rawValue: await self.store.answerKnock(id: reminderID, version: version, action: "snooze")
-                case KnockScheduler.Action.later.rawValue: await self.store.answerKnock(id: reminderID, version: version, action: "later")
-                // Opening or dismissing the knock means it was seen: the repeats stop, and the reminder stays open.
-                default: await KnockScheduler.stop(reminderID: reminderID); await self.synchronize()
-                }
-            } else {
-                await self.synchronize()
+        await answer(action: action, isKnock: isKnock, reminderID: reminderID, version: version, approvalID: isApproval ? approvalID : nil)
+    }
+
+    private func answer(action: String, isKnock: Bool, reminderID: String?, version: Int?, approvalID: String?) async {
+        let background = BackgroundWork("notification answer")
+        defer { background.end() }
+        if let approvalID, action == KnockScheduler.ApprovalAction.approve.rawValue || action == KnockScheduler.ApprovalAction.decline.rawValue {
+            do { try await t3.decide(store, approvalID, approve: action == KnockScheduler.ApprovalAction.approve.rawValue) }
+            catch {
+                // Nothing ran. The owner is told, as the notification they answered is gone; the card in Work still asks.
+                let content = UNMutableNotificationContent()
+                content.title = "Umpi"
+                content.body = "Your answer did not reach Umpi, so nothing ran. Open Work to answer again."
+                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "approval-failed.\(approvalID)", content: content, trigger: nil))
             }
+        } else if isKnock, let reminderID, let version {
+            switch action {
+            case KnockScheduler.Action.done.rawValue: await store.answerKnock(id: reminderID, version: version, action: "done")
+            case KnockScheduler.Action.snooze.rawValue: await store.answerKnock(id: reminderID, version: version, action: "snooze")
+            case KnockScheduler.Action.later.rawValue: await store.answerKnock(id: reminderID, version: version, action: "later")
+            // Opening or dismissing the knock means it was seen: the repeats stop, and the reminder stays open.
+            default: await KnockScheduler.stop(reminderID: reminderID); await synchronize()
+            }
+        } else {
+            await synchronize()
         }
     }
 }

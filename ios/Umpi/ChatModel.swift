@@ -56,7 +56,7 @@ struct ChatPage: Codable, Sendable {
 /// Making a model does no work: the chat view makes one each time the app's root view is drawn and keeps only the
 /// first. The saved copy of the conversation is read, off the main actor, when `entries` is first read.
 @MainActor @Observable
-final class ChatModel {
+final class ChatModel: PairingScoped {
     /// The conversation, oldest first. The first read starts restoring the saved copy; `hasRestored` says when that
     /// is done. Observed by hand, because the read has that effect and a write happens only when the entries changed.
     var entries: [ChatEntry] {
@@ -84,9 +84,21 @@ final class ChatModel {
     @ObservationIgnored private var offlineTimer: Task<Void, Never>?
 
     @ObservationIgnored private var latest = 0
+    /// One read at a time. A read asked for meanwhile is not dropped: it runs when the current one ends.
     @ObservationIgnored private var fetching = false
+    @ObservationIgnored private(set) var needsRefresh = false
+    @ObservationIgnored private(set) var needsRefreshAll = false
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
-    @ObservationIgnored private lazy var session = URLSession(configuration: .ephemeral)
+    /// The socket's first frame says where the chat stands; it changes nothing when this device already has that.
+    @ObservationIgnored private var awaitingFirstFrame = false
+    /// Made on first use, so a model that never connects makes none; invalidated when the model ends or disconnects.
+    @ObservationIgnored private var madeSession: URLSession?
+    private var session: URLSession {
+        if let madeSession { return madeSession }
+        let made = URLSession(configuration: .ephemeral)
+        madeSession = made
+        return made
+    }
     /// Replies that are still being written, as the socket's frames bring them. They are kept apart from `entries`:
     /// text that grows changes neither the entries nor what is derived from them.
     let live = LiveReplies()
@@ -111,8 +123,12 @@ final class ChatModel {
         switch frame.type {
         case "chat":
             guard let latest = frame.latest else { return .none }
-            // A newer position is new messages; the same one means a message changed, such as its buttons.
-            return latest > (log.last?.seq ?? 0) ? .new : .changed
+            let first = awaitingFirstFrame
+            awaitingFirstFrame = false
+            // A newer position is new messages; the same one means a message changed, such as its buttons. The frame
+            // a new socket opens with only says where the chat stands: the same position is nothing new.
+            if latest > (log.last?.seq ?? 0) { return .new }
+            return first ? .none : .changed
         case "reply":
             // The finished entry is here already: frames that come late show nothing.
             if let operation = frame.operationId, log.contains(where: { $0.id == ChatEntry.answerID(operation) }) { return .none }
@@ -141,10 +157,26 @@ final class ChatModel {
         return try JSONDecoder().decode(ChatPage.self, from: data)
     }
 
+    /// A new socket is open: its first frame says where the chat stands.
+    func socketOpened() { awaitingFirstFrame = true }
+
+    /// Ends a read; a read asked for while it ran runs now. Reading every recent entry also covers what is new.
+    private func endFetching(_ store: CompanionStore) async {
+        fetching = false
+        if needsRefreshAll { needsRefreshAll = false; needsRefresh = false; await refreshAll(store) }
+        else if needsRefresh { needsRefresh = false; await refresh(store) }
+    }
+
     /// Reads the newest page, or what is new since the last read.
     func refresh(_ store: CompanionStore) async {
-        guard let transport = store.chatTransport, !fetching else { return }
-        fetching = true; defer { fetching = false }
+        guard let transport = store.chatTransport else { return }
+        guard !fetching else { needsRefresh = true; return }
+        fetching = true
+        await readNew(transport, store)
+        await endFetching(store)
+    }
+
+    private func readNew(_ transport: any CompanionTransport, _ store: CompanionStore) async {
         await restoreSaved().value
         if log.isEmpty { isLoading = true }
         defer { if isLoading { isLoading = false } }
@@ -154,8 +186,7 @@ final class ChatModel {
                 // their current buttons; later reads only fetch what is new.
                 let result = try await page(transport, query: "?limit=50")
                 await show(log.isEmpty ? result.entries : ChatModel.merge(log, result.entries))
-                let older = result.more || (log.first?.seq ?? 0) > (result.entries.first?.seq ?? 0)
-                if older != hasOlder { hasOlder = older }
+                if result.more != hasOlder { hasOlder = result.more }
                 latest = result.latest
                 refreshedOnce = true
             } else {
@@ -184,13 +215,16 @@ final class ChatModel {
         setEntries(entries)
     }
 
-    @ObservationIgnored private var refreshedOnce = false
+    /// Observed: the Mac sets where new messages start once it is true.
+    private var refreshedOnce = false
     /// The first read since launch has finished, so what arrives next is new.
     var hasRefreshed: Bool { refreshedOnce }
 
     init() {}
 
     deinit {
+        socket?.cancel(with: .goingAway, reason: nil)
+        madeSession?.invalidateAndCancel()
         // A model that showed a conversation takes what was kept for drawing it along, so nothing of a pairing that
         // ended stays in memory. A model that was never read kept nothing.
         guard let restoring else { return }
@@ -271,15 +305,17 @@ final class ChatModel {
 
     /// Reads the newest page again, so changed buttons on recent messages show.
     func refreshAll(_ store: CompanionStore) async {
-        guard let transport = store.chatTransport, !fetching else { return }
-        fetching = true; defer { fetching = false }
+        guard let transport = store.chatTransport else { return }
+        guard !fetching else { needsRefreshAll = true; return }
+        fetching = true
         await restoreSaved().value
         if let result = try? await page(transport, query: "?limit=50") { await show(ChatModel.merge(log, result.entries)); latest = result.latest; save(store) }
+        await endFetching(store)
     }
 
     func loadOlder(_ store: CompanionStore) async {
         guard let transport = store.chatTransport, let first = log.first?.seq, hasOlder, !fetching else { return }
-        fetching = true; defer { fetching = false }
+        fetching = true
         do {
             let result = try await page(transport, query: "?before=\(first)&limit=50")
             // The chat shows every entry of the page at once, so all of them are prepared.
@@ -289,34 +325,55 @@ final class ChatModel {
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Older messages could not be loaded."
         }
+        await endFetching(store)
     }
+
+    /// This device was disconnected: the socket closes now and `stayLive` returns without waiting to reconnect.
+    func disconnected() {
+        ended = true
+        hurry = true
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        madeSession?.invalidateAndCancel()
+        madeSession = nil
+        isLive = false
+    }
+    @ObservationIgnored private var ended = false
+    func pairingEnded() { disconnected() }
 
     /// Keeps the socket open while the chat is visible; each "chat changed" reads the new entries.
     func stayLive(_ store: CompanionStore) async {
         var delay: UInt64 = 1
-        while !Task.isCancelled {
-            guard let request = store.chatSocketRequest() else { return }
+        ended = false
+        store.register(self)
+        while !Task.isCancelled, !ended {
+            guard let request = store.chatSocketRequest() else { break }
             let task = session.webSocketTask(with: request)
             socket = task
+            socketOpened()
             task.resume()
-            isLive = true
             await refresh(store)
-            // A connection can die without closing (the Mac sleeps, the network changes), leaving the socket waiting
-            // for ever: a ping that gets no answer closes it, and the loop connects again and reads what was missed.
-            let heartbeat = Task { [weak task] in
+            // Live once the coordinator answers: its first frame, or a ping. A connection can also die without closing
+            // (the Mac sleeps, the network changes), leaving the socket waiting for ever: a ping that gets no answer
+            // closes it, and the loop connects again and reads what was missed.
+            let heartbeat = Task { [weak self, weak task] in
+                var first = true
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(25))
+                    if !first { try? await Task.sleep(for: .seconds(25)) }
+                    first = false
                     guard let task, !Task.isCancelled else { return }
                     if await !ChatModel.ping(task, within: 10) {
                         ChatModel.log.notice("chat socket: no answer to a ping; connecting again")
                         task.cancel(with: .goingAway, reason: nil)
                         return
                     }
+                    if let self, self.socket === task, !self.isLive { self.isLive = true }
                 }
             }
             do {
                 while !Task.isCancelled {
                     let message = try await task.receive()
+                    if socket === task, !isLive { isLive = true }
                     delay = 1
                     if case .string(let text) = message {
                         switch receive(socketText: text) {
@@ -333,11 +390,14 @@ final class ChatModel {
             heartbeat.cancel()
             isLive = false
             task.cancel(with: .goingAway, reason: nil)
+            // Disconnected: nothing to connect to again.
+            if ended || store.chatSocketRequest() == nil { break }
             // Waits before trying again, unless asked to connect at once (the app came back to the front).
             for _ in 0..<delay where !hurry && !Task.isCancelled { try? await Task.sleep(for: .seconds(1)) }
             if hurry { hurry = false; delay = 1 } else { delay = min(delay * 2, 30) }
         }
         socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
         isLive = false
         // The chat stopped watching (it left the screen); that is not being offline.
         offlineTimer?.cancel()

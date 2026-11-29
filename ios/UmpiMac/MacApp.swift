@@ -87,6 +87,7 @@ final class MacApp {
             UserDefaults.standard.set(true, forKey: "mac.launchAtLoginDefaulted")
             if SMAppService.mainApp.status != .enabled { setLaunchAtLogin(true) }
         }
+        store.register(t3)
         capabilities.attach(store: store)
         store.configureEffects(capabilities: { [weak capabilities] in
             await capabilities?.refreshCapabilities() ?? []
@@ -95,7 +96,11 @@ final class MacApp {
             return await capabilities.execute(action: action, jobs: store.jobs)
         })
         let keys = HotKeys()
-        keys.onPress = { [weak self] action in self?.panel.toggle(action == .voice ? .voice : .chat) }
+        keys.onPress = { [weak self] action in
+            // One voice conversation at a time: voice mode in the panel ends the main window's.
+            if action == .voice { self?.mainTalking = false }
+            self?.panel.toggle(action == .voice ? .voice : .chat)
+        }
         hotKeys = keys
         refusedShortcuts = Set(keys.registerSaved())
         if showWindow { showMain() }
@@ -105,7 +110,11 @@ final class MacApp {
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.store.isPaired else { return }
-                Task { await self.synchronize(); await self.t3.loadRequests(self.store) }
+                Task {
+                    await self.synchronize()
+                    await self.t3.loadRequests(self.store)
+                    await MemoryReviewModel.shared.load(self.store)
+                }
             }
         }
     }
@@ -179,8 +188,10 @@ final class MacApp {
 
     // MARK: Notifications
 
+    /// Runs on each change of the chat's entries, and once its first read has finished (which may change none), so
+    /// where new messages start is set before the next message arrives.
     private func watchChat() {
-        withObservationTracking { _ = chat.entries } onChange: { [weak self] in
+        withObservationTracking { _ = chat.entries; _ = chat.hasRefreshed } onChange: { [weak self] in
             Task { @MainActor in
                 self?.announceNewMessages()
                 self?.watchChat()

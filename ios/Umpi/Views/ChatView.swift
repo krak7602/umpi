@@ -605,11 +605,24 @@ struct PreparedAttachment {
     /// The provider's file lasts only for its callback, so it is copied out there.
     nonisolated private static func copyOut(_ url: URL?, _ error: Error?, _ suggested: String?, _ directory: URL) throws -> URL {
         guard let url else { throw error ?? MediaError.unreadable("The pasted item could not be read.") }
-        let name = suggested.map { "\($0).\(url.pathExtension)" } ?? url.lastPathComponent
+        let name = pastedName(suggested, file: url)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let copy = directory.appendingPathComponent(name)
         try FileManager.default.copyItem(at: url, to: copy)
         return copy
+    }
+
+    /// The name for a pasted file: the name the source suggested, as one file name (a "/" or ":" becomes "-"), with the
+    /// file's extension added only when the name does not already end in it. Without a usable name, the file's own.
+    nonisolated static func pastedName(_ suggested: String?, file: URL) -> String {
+        let fallback = file.lastPathComponent
+        let cleaned = (suggested ?? "").replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != ".", cleaned != "..", !cleaned.allSatisfy({ $0 == "." || $0 == "-" }) else { return fallback }
+        let fileExtension = file.pathExtension
+        guard !fileExtension.isEmpty else { return cleaned }
+        if (cleaned as NSString).pathExtension.caseInsensitiveCompare(fileExtension) == .orderedSame { return cleaned }
+        return "\(cleaned).\(fileExtension)"
     }
 
     @MainActor static func photos(_ items: [PhotosPickerItem]) async throws -> PreparedAttachment {
@@ -697,9 +710,9 @@ private struct ChatBubble: View {
     var body: some View {
         VStack(alignment: entry.fromOwner ? .trailing : .leading, spacing: 6) {
             if let approval {
-                T3ApprovalCard(request: approval) { approve in Task { await t3.decide(store, approval.id, approve: approve) } }
+                T3ApprovalCard(request: approval) { approve in _ = try await t3.decide(store, approval.id, approve: approve) }
             } else if let memoryReview {
-                MemoryReviewCard(review: memoryReview) { approve in Task { await MemoryReviewModel.shared.decide(store, memoryReview.id, approve: approve) } }
+                MemoryReviewCard(review: memoryReview) { approve in try await MemoryReviewModel.shared.decide(store, memoryReview.id, approve: approve) }
             } else {
                 if entry.fromOwner { ownerBubble } else if entry.kind == "message" { messageCard } else { reply }
                 // UI blocks Umpi composed, under the text, in order. Each is as wide as the message; a wide table

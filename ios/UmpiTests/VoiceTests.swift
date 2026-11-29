@@ -172,4 +172,99 @@ final class VoiceTests: XCTestCase {
         XCTAssertEqual(VoiceConversation.spokenLead("Here it is:\nhttps://example.com"), "Here it is:")
         XCTAssertEqual(VoiceConversation.spokenLead("Just talking."), "Just talking.")
     }
+
+    // MARK: Finding speech by time
+
+    /// A steady tone loud enough to be a voice, or a near silence, in buffers of `frames` samples at `rate`.
+    private func feed(_ activity: inout VoiceActivity, seconds: Double, loud: Bool, frames: Int, rate: Double = 48_000,
+                      track: Bool = true, each: ((VoiceActivity.Sound, VoiceActivity) -> Void)? = nil) {
+        let total = Int((seconds * rate).rounded())
+        var done = 0
+        while done < total {
+            let count = min(frames, total - done)
+            let samples: [Float] = (0..<count).map { i in
+                let t = Double(done + i) / rate
+                return Float(loud ? 0.3 * sin(2 * .pi * 220 * t) : 0.0001 * sin(2 * .pi * 50 * t))
+            }
+            let sound = samples.withUnsafeBufferPointer { activity.analyze($0, rate: rate, strict: false, muted: false) }
+            if track { activity.track(sound) }
+            each?(sound, activity)
+            done += count
+        }
+    }
+
+    /// CoreAudio may deliver 10.7 ms, 20 ms, or 100 ms at a time; the owner speaking must count the same in each.
+    func testSpeechHoldsTheTurnOpenWhateverTheBufferSize() {
+        for frames in [512, 960, 4_800] {
+            var activity = VoiceActivity()
+            feed(&activity, seconds: 0.5, loud: false, frames: frames)
+            activity.startTurn()
+            var longestQuietWhileTalking = 0.0
+            feed(&activity, seconds: 1.0, loud: true, frames: frames) { _, now in longestQuietWhileTalking = max(longestQuietWhileTalking, now.quiet) }
+            XCTAssertLessThan(longestQuietWhileTalking, 0.05, "\(frames)-sample buffers: talking is not quiet")
+            feed(&activity, seconds: 1.0, loud: false, frames: frames)
+            XCTAssertEqual(activity.quiet, 1.0, accuracy: 0.1, "\(frames)-sample buffers: a second of quiet after talking")
+            XCTAssertEqual(activity.heard, 2.0, accuracy: 0.001, "\(frames)-sample buffers: heard time is the audio's own length")
+        }
+    }
+
+    func testAShortClickDoesNotHoldTheTurnOpen() {
+        for frames in [512, 960, 4_800] {
+            var activity = VoiceActivity()
+            feed(&activity, seconds: 0.5, loud: false, frames: frames)
+            activity.startTurn()
+            feed(&activity, seconds: 0.4, loud: false, frames: frames)
+            // About 20 ms of sound: less than the 40 ms within 100 ms that speech needs.
+            feed(&activity, seconds: 0.02, loud: true, frames: min(frames, 960))
+            feed(&activity, seconds: 0.4, loud: false, frames: frames)
+            XCTAssertEqual(activity.quiet, 0.82, accuracy: 0.03, "\(frames)-sample buffers: a click does not reset the quiet")
+        }
+    }
+
+    func testTheOwnerStartsTalkingAfterTheSameTimeWhateverTheBufferSize() {
+        for frames in [512, 960, 4_800] {
+            var quiet = VoiceActivity()
+            feed(&quiet, seconds: 0.5, loud: false, frames: frames, track: false)
+            feed(&quiet, seconds: 0.1, loud: true, frames: frames, track: false)
+            XCTAssertFalse(quiet.started, "\(frames)-sample buffers: 100 ms of sound is not the owner starting")
+
+            var talking = VoiceActivity()
+            feed(&talking, seconds: 0.5, loud: false, frames: frames, track: false)
+            feed(&talking, seconds: 0.3, loud: true, frames: frames, track: false)
+            XCTAssertTrue(talking.started, "\(frames)-sample buffers: 300 ms of voice starts the owner's turn")
+            XCTAssertTrue(talking.cutsIn, "\(frames)-sample buffers: and is enough to check for words over Umpi")
+        }
+    }
+
+    func testVoicedTimeCountsOnlyThePartOfAStepInsideTheWindow() {
+        var activity = VoiceActivity()
+        activity.add(seconds: 0.02, voiced: true)
+        activity.add(seconds: 0.02, voiced: false)
+        XCTAssertEqual(activity.voiced(inLast: 0.03), 0.01, accuracy: 1e-9)
+        XCTAssertEqual(activity.voiced(inLast: 1), 0.02, accuracy: 1e-9)
+        activity.clearRecent()
+        XCTAssertEqual(activity.voiced(inLast: 1), 0)
+    }
+
+    // MARK: Phonon-2's time limit
+
+    func testASlowTranscriptionIsNotWaitedForAfterTheLimit() async {
+        let started = Date()
+        let late = await VoiceConversation.firstOf(seconds: 0.2) { () -> String? in
+            try? await Task.sleep(for: .seconds(5))
+            return "too late"
+        }
+        XCTAssertNil(late ?? nil)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "the limit returns without waiting for the work")
+        let quick = await VoiceConversation.firstOf(seconds: 2) { () -> String? in "in time" }
+        XCTAssertEqual(quick ?? nil, "in time")
+        XCTAssertEqual(VoiceConversation.phononLimit(60), 7, accuracy: 0.001)
+    }
+
+    func testAReplyAllForTheChatSpeaksNothing() {
+        var filter = SpokenFilter()
+        let spoken = filter.feed("<chat>| Day | Rain |\n| Mon | 2 mm |</chat>") + filter.feed("", end: true)
+        XCTAssertEqual(spoken, "")
+        XCTAssertTrue(filter.sawShown, "voice mode then points to the chat instead of reading the table")
+    }
 }

@@ -23,10 +23,10 @@ struct T3MachinesSection: View {
                     }
                     Text(machine.summary).font(.footnote).foregroundStyle(machine.connected ? Color.secondary : Color.orange)
                 }
-                .swipeActions { Button(machine.cloud ? "Delete" : "Remove", role: .destructive) { Task { await t3.remove(store, machine) } } }
+                .swipeActions { Button(machine.cloud ? "Delete" : "Remove", role: .destructive) { Task { await remove(machine) } } }
                 #if os(macOS)
                 // A Mac form has no swipe: the same action is in the row's context menu.
-                .contextMenu { Button(machine.cloud ? "Delete" : "Remove", role: .destructive) { Task { await t3.remove(store, machine) } } }
+                .contextMenu { Button(machine.cloud ? "Delete" : "Remove", role: .destructive) { Task { await remove(machine) } } }
                 #endif
             }
             Button { adding = true } label: { Label("Add a machine", systemImage: "plus") }
@@ -42,6 +42,11 @@ struct T3MachinesSection: View {
         // Back from the approval page in Safari: show the new state.
         .onChange(of: scenePhase) { _, phase in if phase == .active { Task { await t3.loadMachines(store) } } }
         .sheet(isPresented: $adding) { T3AddMachineView { page in adding = false; openURL(page) } }
+    }
+
+    private func remove(_ machine: T3Machine) async {
+        do { try await t3.remove(store, machine); message = nil }
+        catch { message = (error as? LocalizedError)?.errorDescription ?? "\(machine.label) could not be removed." }
     }
 
     private func approve(_ machine: T3Machine) async {
@@ -143,9 +148,12 @@ struct T3ThreadRow: View {
 /// changes in place once it is answered.
 struct T3ApprovalCard: View {
     let request: T3Request
-    /// The message's buttons, Approve then Decline; nil where the card cannot be answered.
-    var answer: ((Bool) -> Void)?
+    /// The message's buttons, Approve then Decline; nil where the card cannot be answered. Throws when the answer did
+    /// not reach the coordinator.
+    var answer: ((Bool) async throws -> Void)?
     @State private var working = false
+    /// Why this card's last answer did not go through.
+    @State private var problem: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -177,28 +185,38 @@ struct T3ApprovalCard: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onChange(of: request.status) { _, _ in working = false }
+    }
+
+    private func decide(_ approve: Bool) {
+        guard let answer, !working else { return }
+        working = true
+        problem = nil
+        Task {
+            defer { working = false }
+            do { try await answer(approve) }
+            catch { problem = (error as? LocalizedError)?.errorDescription ?? "The answer did not reach Umpi. Nothing ran." }
+        }
     }
 
     @ViewBuilder private var state: some View {
         if request.pending && working {
             HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Sending to \(request.machineLabel)…") }.font(.subheadline).padding(.top, 2)
-        } else if request.pending, let answer {
+        } else if request.pending, answer != nil {
             #if os(macOS)
             // Mac push buttons at their own width, the default on the right, as in a Mac dialog.
             HStack(spacing: 8) {
                 Spacer()
-                Button { working = true; answer(false) } label: { Text("Decline").frame(minWidth: 64) }
+                Button { decide(false) } label: { Text("Decline").frame(minWidth: 64) }
                     .buttonStyle(.bordered)
-                Button { working = true; answer(true) } label: { Text("Approve").frame(minWidth: 64) }
+                Button { decide(true) } label: { Text("Approve").frame(minWidth: 64) }
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(.regular).padding(.top, 2)
             #else
             HStack(spacing: 8) {
-                Button { working = true; answer(false) } label: { Text("Decline").foregroundStyle(.primary).frame(maxWidth: .infinity) }
+                Button { decide(false) } label: { Text("Decline").foregroundStyle(.primary).frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered).tint(Color(.systemGray))
-                Button { working = true; answer(true) } label: { Text("Approve").fontWeight(.semibold).frame(maxWidth: .infinity) }
+                Button { decide(true) } label: { Text("Approve").fontWeight(.semibold).frame(maxWidth: .infinity) }
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(.large).padding(.top, 2)
@@ -206,6 +224,7 @@ struct T3ApprovalCard: View {
             if let expires = request.expires {
                 Text("Runs once · expires \(expires, format: .relative(presentation: .named))").font(.caption2).foregroundStyle(.tertiary).frame(maxWidth: .infinity)
             }
+            if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
         } else {
             HStack(spacing: 6) {
                 switch request.status {
@@ -239,6 +258,9 @@ struct T3ThreadView: View {
     @State private var read: T3ThreadRead?
     @State private var problem: String?
     @State private var questions: [T3QuestionSet] = []
+    /// Answers chosen so far, by question set and question: a set is sent once each of its questions has one.
+    @State private var chosen: [String: [String: T3CodeModel.AnswerValue]] = [:]
+    @State private var answering: Set<String> = []
     @State private var draft = ""
     @State private var sending = false
     @State private var notice: String?
@@ -289,7 +311,11 @@ struct T3ThreadView: View {
                         }
                         ForEach(questions) { set in
                             ForEach(set.questions) { question in
-                                T3QuestionCard(question: question) { value in Task { await answer(set, question, value) } }
+                                T3QuestionCard(question: question, chosen: chosen[set.requestId]?[question.id],
+                                               waiting: set.questions.count > 1 ? Self.left(set, chosen[set.requestId] ?? [:]) : 0) { value in
+                                    Task { await answer(set, question, value) }
+                                }
+                                .disabled(answering.contains(set.requestId))
                             }
                         }
                         if current.status == "waiting" && questions.isEmpty {
@@ -398,10 +424,22 @@ struct T3ThreadView: View {
         }
     }
 
+    /// How many of the set's questions still have no answer.
+    static func left(_ set: T3QuestionSet, _ answers: [String: T3CodeModel.AnswerValue]) -> Int {
+        set.questions.filter { answers[$0.id] == nil }.count
+    }
+
+    /// Keeps the answer; once every question in the set has one, sends them together. The set stays shown until then.
     private func answer(_ set: T3QuestionSet, _ question: T3QuestionSet.Question, _ value: T3CodeModel.AnswerValue) async {
+        chosen[set.requestId, default: [:]][question.id] = value
+        let answers = chosen[set.requestId] ?? [:]
+        guard Self.left(set, answers) == 0, !answering.contains(set.requestId) else { return }
+        answering.insert(set.requestId)
+        defer { answering.remove(set.requestId) }
         do {
-            try await t3.answer(store, machine: machine.id, thread: thread.threadId, question: set.requestId, answers: [question.id: value])
+            try await t3.answer(store, machine: machine.id, thread: thread.threadId, question: set.requestId, answers: answers)
             questions.removeAll { $0.requestId == set.requestId }
+            chosen[set.requestId] = nil
             notice = "Answered"
             try? await Task.sleep(for: .seconds(2))
             await load()
@@ -421,6 +459,10 @@ struct T3ThreadView: View {
 /// What an agent asks, with its choices as plain rows: a tap answers. No frame, no colour: it reads as part of the thread.
 struct T3QuestionCard: View {
     let question: T3QuestionSet.Question
+    /// The answer picked for this question while others in its set are still open.
+    var chosen: T3CodeModel.AnswerValue? = nil
+    /// Questions in the set still without an answer.
+    var waiting = 0
     let answer: (T3CodeModel.AnswerValue) -> Void
     @State private var picked: Set<String> = []
     @State private var own = ""
@@ -450,6 +492,10 @@ struct T3QuestionCard: View {
             }
             if question.multiSelect == true {
                 Button("Answer") { answer(.many(Array(picked))) }.buttonStyle(.borderedProminent).disabled(picked.isEmpty)
+            }
+            if let chosen {
+                Label("Your answer: \(chosen.text)", systemImage: "checkmark.circle.fill").font(.footnote).foregroundStyle(.secondary)
+                if waiting > 0 { Text("Sent once the other \(waiting == 1 ? "question has" : "\(waiting) questions have") an answer.").font(.caption).foregroundStyle(.tertiary) }
             }
             if question.allowCustomAnswer == true || question.options.isEmpty {
                 HStack {

@@ -256,18 +256,12 @@ actor PhononTranscriber {
     }
 
     /// `work`'s result, or nil (outer) when it takes longer than `seconds`; it is not waited for after that.
-    private static func firstOf<T: Sendable>(seconds: Double, _ work: @escaping @Sendable () async -> T) async -> T? {
+    static func firstOf<T: Sendable>(seconds: Double, _ work: @escaping @Sendable () async -> T) async -> T? {
         let once = Once()
         return await withCheckedContinuation { (done: CheckedContinuation<T?, Never>) in
             Task { let value = await work(); if once.claim() { done.resume(returning: .some(value)) } }
             Task { try? await Task.sleep(for: .seconds(seconds)); if once.claim() { done.resume(returning: .none) } }
         }
-    }
-
-    private final class Once: @unchecked Sendable {
-        private let lock = NSLock()
-        private var claimed = false
-        func claim() -> Bool { lock.withLock { defer { claimed = true }; return !claimed } }
     }
 
     /// Frees the loaded models, keeping their files; they load again in seconds, as Core ML keeps the compiled result.
