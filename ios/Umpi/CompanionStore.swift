@@ -183,6 +183,11 @@ final class CompanionStore {
         struct Report: Encodable { var scheduled: [Knock] }
         let report = Report(scheduled: set.map { Knock(id: $0.id, version: $0.version) })
         let signature = report.scheduled.map { "\($0.id):\($0.version)" }.sorted().joined(separator: ",")
+        // With no scheduled reminders and nothing reported yet, an empty report changes nothing on the coordinator.
+        if reportedKnocks == nil, signature.isEmpty, !reminders.contains(where: { $0.status == "scheduled" }) {
+            reportedKnocks = ""
+            return
+        }
         guard signature != reportedKnocks, let body = try? JSONEncoder().encode(report) else { return }
         if (try? await client.send(path: "/api/device/knocks", method: "POST", body: body)) != nil { reportedKnocks = signature }
     }

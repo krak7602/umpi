@@ -28,7 +28,10 @@ export class KnockPushStore {
     return row ? JSON.parse(row.data) as KnockPush : undefined;
   }
   nextDue(): number | undefined { return this.db.all<{ at: number }>("SELECT at FROM umpi_knock_push WHERE status='pending' ORDER BY at LIMIT 1")[0]?.at; }
-  finish(id: string, status: "sent" | "skipped" | "failed"): void { this.db.all("UPDATE umpi_knock_push SET status=? WHERE id=?", status, id); }
+  finish(id: string, status: "sent" | "skipped" | "failed"): void {
+    this.db.all("UPDATE umpi_knock_push SET status=? WHERE id=?", status, id);
+    this.db.all("DELETE FROM umpi_knock_push WHERE status<>'pending' AND at<?", this.now() - 7 * 86_400_000);
+  }
   status(): object {
     return Object.fromEntries(this.db.all<{ status: string; n: number }>("SELECT status, count(*) AS n FROM umpi_knock_push GROUP BY status").map(row => [row.status, row.n]));
   }

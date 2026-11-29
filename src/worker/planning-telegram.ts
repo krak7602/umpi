@@ -28,6 +28,7 @@ export function enqueuePlanningControls(runtime: PlanningRuntime, requestId: str
       [configureToken, { groupId, settingsVersion: settings.version, action: "configure", enabled: !settings.enabled, time: settings.time }],
     ];
     for (const [token, button] of buttons) owner.db.all("INSERT INTO umpi_planning_buttons VALUES (?,?)", token, JSON.stringify(button));
+    owner.db.all("DELETE FROM umpi_planning_buttons WHERE rowid NOT IN (SELECT rowid FROM umpi_planning_buttons ORDER BY rowid DESC LIMIT 200)");
     owner.enqueue(groupId, "telegram", formatPlanningStatus(runtime), { inline_keyboard: [
       [{ text: "Prepare today", callback_data: prepareToken }],
       [{ text: settings.enabled ? "Pause daily preparation" : "Enable daily preparation", callback_data: configureToken }],

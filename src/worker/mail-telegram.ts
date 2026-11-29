@@ -32,6 +32,9 @@ function table(runtime: MailRuntime): void {
 function addButton(runtime: MailRuntime, token: string, button: MailButton): void {
   runtime.store.db.all("INSERT INTO umpi_mail_buttons VALUES (?,?)", token, JSON.stringify(button));
 }
+function pruneButtons(runtime: MailRuntime): void {
+  runtime.store.db.all("DELETE FROM umpi_mail_buttons WHERE rowid NOT IN (SELECT rowid FROM umpi_mail_buttons ORDER BY rowid DESC LIMIT 200)");
+}
 export function enqueueMailControls(runtime: MailRuntime, requestId: string): void {
   table(runtime);
   const owner = runtime.store.proactive.owner;
@@ -68,6 +71,7 @@ export function enqueueMailControls(runtime: MailRuntime, requestId: string): vo
       keyboard.push(actions);
     }
     owner.enqueue(groupId, "telegram", formatMailStatus(runtime), { inline_keyboard: keyboard });
+    pruneButtons(runtime);
     return { posted: true };
   });
 }

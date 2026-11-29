@@ -25,6 +25,7 @@ export function enqueueBriefControls(store: BriefStore, requestId: string): void
     for (const [token, button] of [[now, { groupId, settingsVersion: settings.version, action: "now" }], [configure, { groupId, settingsVersion: settings.version, action: "configure", enabled: !settings.enabled }]] as [string, BriefButton][]) {
       owner.db.all("INSERT INTO umpi_brief_buttons VALUES (?,?)", token, JSON.stringify(button));
     }
+    owner.db.all("DELETE FROM umpi_brief_buttons WHERE rowid NOT IN (SELECT rowid FROM umpi_brief_buttons ORDER BY rowid DESC LIMIT 200)");
     const keyboard: TelegramMarkup["inline_keyboard"] = [];
     if (settings.enabled) keyboard.push([{ text: "Brief now", callback_data: now }]);
     keyboard.push([{ text: settings.enabled ? "Pause morning brief" : `Enable at ${settings.time}`, callback_data: configure }]);
