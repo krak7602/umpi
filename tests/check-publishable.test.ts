@@ -188,3 +188,44 @@ test("the check fails closed: no repository, no files, or an unreadable index is
     assert.deepEqual(bare.errors, []); assert.equal(bare.files, 1);
   } finally { rmSync(outside, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("tree scans (`--all`) do not require a configured git commit identity, while staged checks still fail closed", () => {
+  const root = mkdtempSync(join(tmpdir(), "umpi-publishable-noident-"));
+  const saved = {
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM,
+    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME,
+    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL,
+    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME,
+    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL,
+    EMAIL: process.env.EMAIL,
+  };
+  try {
+    process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+    process.env.GIT_CONFIG_SYSTEM = "/dev/null";
+    delete process.env.GIT_AUTHOR_NAME;
+    delete process.env.GIT_AUTHOR_EMAIL;
+    delete process.env.GIT_COMMITTER_NAME;
+    delete process.env.GIT_COMMITTER_EMAIL;
+    delete process.env.EMAIL;
+    execFileSync("git", ["init", "--quiet"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["config", "user.useConfigOnly", "true"], { cwd: root, stdio: "ignore" });
+    writeFileSync(join(root, "clean.ts"), "export const ok = true;\n");
+    execFileSync("git", ["add", "clean.ts"], { cwd: root, stdio: "ignore" });
+
+    const all = checkPublishable(root, { all: true });
+    assert.deepEqual(all.errors, []);
+    assert.deepEqual(all.hits, []);
+    assert.equal(all.files, 1);
+
+    const staged = checkPublishable(root);
+    assert.equal(staged.errors.length, 1);
+    assert.match(staged.errors[0]!, /^git var failed with exit status 128/);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});

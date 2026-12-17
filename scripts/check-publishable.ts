@@ -307,12 +307,14 @@ function check(root: string, options: { all?: boolean; preview?: boolean }): Che
   // Files were listed and none could be read: the check saw nothing it was asked to check.
   if (open.length > 0 && files === 0 && unread === open.length) errors.push(`none of the ${open.length} listed files could be read`);
 
-  // A commit also publishes the author and committer identity.
-  for (const role of ["AUTHOR", "COMMITTER"]) {
-    const identity = git(root, ["var", `GIT_${role}_IDENT`]).toString("utf8").replace(/\s+\d+\s+[+-]\d{4}\s*$/, "");
-    const where = `git ${role.toLowerCase()} identity`;
-    for (const entry of deny) if (entry.pattern.test(identity)) denied(where, 0, entry.line, "the identity");
-    for (const finding of scanText(identity)) if (finding.category === "email") hits.push({ path: where, line: 0, category: "email", message: finding.message });
+  // A commit also publishes the author and committer identity. Tree scans (`--all`, such as CI) are not creating a commit.
+  if (!options.all) {
+    for (const role of ["AUTHOR", "COMMITTER"]) {
+      const identity = git(root, ["var", `GIT_${role}_IDENT`]).toString("utf8").replace(/\s+\d+\s+[+-]\d{4}\s*$/, "");
+      const where = `git ${role.toLowerCase()} identity`;
+      for (const entry of deny) if (entry.pattern.test(identity)) denied(where, 0, entry.line, "the identity");
+      for (const finding of scanText(identity)) if (finding.category === "email") hits.push({ path: where, line: 0, category: "email", message: finding.message });
+    }
   }
 
   hits.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
