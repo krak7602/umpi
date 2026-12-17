@@ -1,7 +1,7 @@
 ---
 title: Persistent assistant runtime
 aliases: [coordinator, Telegram adapter, reminders, mail follow-through, situation record, morning brief, nightly run, dream, control API]
-updated: 2026-11-30
+updated: 2026-12-17
 ---
 
 # Persistent assistant runtime
@@ -513,6 +513,7 @@ Exact `GET` and `HEAD` requests to `/`, `/privacy`, and `/terms` serve public st
 | `GET /api/planning/writes/:id` | Control | Exact retained before/after text and receipt for private review |
 | `POST /api/planning/writes/:id/abandon` | Control | `{expectedStatus}` of `prepared` or `unconfirmed`; explicit release, never remote undo |
 | `POST /api/auth` | Control | Canonical OAuth credential for a supported provider; metadata-only response |
+| `DELETE /api/auth/:provider` | Control | Remove the stored OAuth credential for a supported provider; metadata-only response |
 | `GET /api/core-context` | Control | Private selected context, source mappings/hashes, current revision, and pending-source flags |
 | `PUT /api/core-context` | Control | `{expectedRevision, blocks}`; atomic synchronized replacement, stale revision HTTP 409, invalid provenance HTTP 400 |
 | `GET /api/core-context/reviews` | Control | Pending owner reviews; not committed memory |

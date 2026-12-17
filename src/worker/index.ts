@@ -6,7 +6,7 @@ import { Harness, createRegistry, type Extension } from "@earendil-works/pi-dura
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { createAssistantModels, selectAssistantModel, DEFAULT_PROVIDER, DEFAULT_MODEL } from "../model/provider.js";
-import { parseAssistantCredential } from "../model/credentials.js";
+import { assertAssistantProvider, parseAssistantCredential } from "../model/credentials.js";
 import { InputError, boundedText, identifier, record } from "../shared/protocol.js";
 import { DurableCredentials } from "./credentials.js";
 import { Store, StateError, type ButtonBinding, type Channel, type Operation, type OwnerMessageSource, type Reminder, type TelegramMarkup } from "./store.js";
@@ -1174,6 +1174,15 @@ export class Assistant extends Agent<Env> {
         if (providerId === this.providerId) this.modelIssue = undefined;
         await this.coordinator.wake();
         return Response.json({ providerId, stored: true });
+      }
+      const authDelete = /^\/api\/auth\/([a-z0-9-]+)$/.exec(path);
+      if (authDelete && request.method === "DELETE") {
+        const providerId = authDelete[1]!;
+        try { assertAssistantProvider(providerId); }
+        catch { throw new InputError("Unsupported provider ID"); }
+        await this.credentials.delete(providerId);
+        if (providerId === this.providerId) this.modelIssue = undefined;
+        return Response.json({ providerId, deleted: true });
       }
       if (path === "/api/messages" && request.method === "POST") {
         const body = record(await readJson(request));

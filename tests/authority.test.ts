@@ -184,7 +184,7 @@ test("no route family is reachable without its own credential", async () => {
   const env = { UMPI_CONTROL_TOKEN: "c".repeat(40), UMPI_EXECUTOR_TOKEN: "e".repeat(40), UMPI_BROWSER_SYNC_TOKEN: "s".repeat(40) };
   const request = (method: string, path: string, token?: string) => new Request(`https://coordinator.example${path}`, { method, headers: token ? { authorization: `Bearer ${token}` } : {} });
   const control: [string, string][] = [
-    ["GET", "/api/status"], ["POST", "/api/messages"], ["GET", "/api/messages/m-1"], ["GET", "/api/jobs"], ["POST", "/api/jobs/job-1/approve"], ["GET", "/api/reminders"], ["GET", "/api/auth"],
+    ["GET", "/api/status"], ["POST", "/api/messages"], ["GET", "/api/messages/m-1"], ["GET", "/api/jobs"], ["POST", "/api/jobs/job-1/approve"], ["GET", "/api/reminders"], ["GET", "/api/auth"], ["DELETE", "/api/auth/anthropic"],
     ["GET", "/api/core-context"], ["GET", "/api/core-context/reviews"], ["GET", "/api/core-context/history"], ["POST", "/api/core-context/restore"], ["POST", "/api/model/fallback/check"],
     ["GET", "/api/schedule"], ["PUT", "/api/schedule/settings"], ["GET", "/api/planning"], ["POST", "/api/planning/prepare"], ["GET", "/api/mail"], ["POST", "/api/mail/check"],
     ["GET", "/api/brief"], ["POST", "/api/brief/run"], ["GET", "/api/situation"], ["GET", "/api/alerts"], ["PUT", "/api/alerts/settings"], ["GET", "/api/journal"], ["GET", "/api/dream"], ["POST", "/api/dream/run"],
@@ -211,5 +211,5 @@ test("no route family is reachable without its own credential", async () => {
     await assert.rejects(authorize(request(method, path, "d".repeat(40)), env, () => { throw new StateError(401, "Unknown device"); }), { status: 401 });
   }
   // A path outside the table of routes does not exist, with or without a credential.
-  for (const path of ["/api", "/api/statuses", "/api/executor", "/api/device", "/internal/state"]) await assert.rejects(authorize(request("GET", path, env.UMPI_CONTROL_TOKEN), env), { status: 404 }, path);
+  for (const path of ["/api", "/api/statuses", "/api/executor", "/api/device", "/internal/state", "/api/auth/anthropic"]) await assert.rejects(authorize(request("GET", path, env.UMPI_CONTROL_TOKEN), env), { status: 404 }, path);
 });
