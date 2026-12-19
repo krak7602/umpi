@@ -486,14 +486,19 @@ export class SubagentRuntime {
   async stop(parentSessionId: string, runId: string): Promise<void> {
     identifier(parentSessionId, "parent session ID"); identifier(runId, "coding run ID");
     const harness = await this.host.harness();
+    // Skip the commit entirely when every coding child for this run is already idle with no pending reporters.
+    const needsStop = (await records(harness, context)).some(
+      agent => agent.scope.kind === "coding" && agent.scope.parentSessionId === parentSessionId && agent.scope.runId === runId
+        && (agent.status !== "idle" || agent.reporters.length > 0),
+    );
+    if (!needsStop) return;
     const targets = await harness.commit(async tx => {
       const found: AgentRecord[] = [];
       for (const id of (await tx.doc(Index)).ids) {
         const agent = (await tx.doc(Agents, id, null)).agent;
-        if (agent?.scope.kind === "coding" && agent.scope.parentSessionId === parentSessionId && agent.scope.runId === runId) {
-          const outcome = agent.status === "idle" && agent.reporters.length === 0 ? agent.outcome : null;
+        if (agent?.scope.kind === "coding" && agent.scope.parentSessionId === parentSessionId && agent.scope.runId === runId
+          && (agent.status !== "idle" || agent.reporters.length > 0)) {
           this.markStop(agent, "cancelled");
-          if (outcome !== null) agent.outcome = outcome;
           found.push({ ...agent, scope: scopeOf(agent.scope), reporters: [...agent.reporters] });
         }
       }

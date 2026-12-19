@@ -112,9 +112,20 @@ export class BrowserSnapshots {
     if (!this.available()) return undefined;
     const candidates = this.store.snapshotCandidates(), snapshots = this.store.snapshots();
     if (!candidates.length && !snapshots.length) return undefined;
-    let due = this.store.snapshotPruneDue() ?? now;
-    for (const candidate of candidates) due = Math.min(due, candidate.nextAttemptAt);
-    return Math.max(now, due);
+    let due = Infinity;
+    const counts = new Map<string, number>();
+    for (const snapshot of snapshots) {
+      const count = (counts.get(snapshot.siteId) ?? 0) + 1; counts.set(snapshot.siteId, count);
+      if (this.store.snapshotPinned(snapshot.snapshotId)) continue;
+      due = Math.min(due, count > 2 ? now : Date.parse(snapshot.expiresAt));
+    }
+    for (const candidate of candidates) {
+      if (this.store.snapshotPinned(candidate.metadata.snapshotId)) continue;
+      due = Math.min(due, candidate.nextAttemptAt);
+    }
+    if (!Number.isFinite(due)) return undefined;
+    const retryFloor = this.store.snapshotPruneDue();
+    return Math.max(now, retryFloor !== undefined && due <= now ? Math.max(due, retryFloor) : due);
   }
   drivePrune(now = Date.now()): Promise<void> {
     const due = this.nextDue(now);
@@ -152,7 +163,8 @@ export class BrowserSnapshots {
       try { await this.bucket().delete(candidate.key); deleted = true; } catch { /* Durable ledger retains a failed or uncertain DELETE. */ }
       this.store.finishSnapshotDelete(id, deleted, now);
     }
-    // Additional bounded batches need an alarm even when the Mac is offline.
-    if (deferred) this.store.saveSnapshotPruneDue(now + 2_000);
+    // Additional bounded batches need an alarm even when the Mac is offline. A clean pass clears the crash-retry floor
+    // so nextDue waits for the earliest actual expiry or candidate retry instead of waking every 15 minutes.
+    this.store.saveSnapshotPruneDue(deferred ? now + 2_000 : 0);
   }
 }

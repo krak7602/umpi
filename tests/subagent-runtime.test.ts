@@ -433,6 +433,14 @@ test("scope invalidation and coding lifecycle stop join real child work without 
   assert.equal((await childTasks(f.harness)).items.length, 1);
   assert.ok([...f.reports.values()].every(report => report.outcome === "cancelled"));
   assert.equal(await f.runtime.nextDue(), undefined);
+  // Repeated stop calls on an already-idle child with no pending reporters must be a no-op (no version churn).
+  const settledVersion = record(await f.runtime.read(String(created.agentId))).version;
+  await f.runtime.stop(String(f.rootId), "run-one");
+  await f.runtime.stop(String(f.rootId), "run-one");
+  const afterRepeat = record(await f.runtime.read(String(created.agentId)));
+  assert.equal(afterRepeat.version, settledVersion);
+  assert.equal(afterRepeat.status, "idle");
+  assert.equal(await f.runtime.nextDue(), undefined);
 });
 
 test("recovery after application admission but before native acknowledgement reuses the exact report identity", async t => {

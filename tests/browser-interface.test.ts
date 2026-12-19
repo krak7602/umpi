@@ -231,13 +231,23 @@ test("cleanup fences an interrupted admission before a late PUT receipt without 
 });
 
 test("offline housekeeping expires even the latest committed snapshots, independently of browser/model availability", async t => {
-  const f = fixture(t), snapshot = await f.upload("snapshot-1");
+  const f = fixture(t), oldest = await f.upload("snapshot-3");
   await f.snapshots.prune();
-  const expiredAt = Date.parse(snapshot.expiresAt) + 1;
+  // With <= 2 unexpired snapshots and no delete candidates, nextDue waits until expiresAt rather than polling every 15 minutes.
+  assert.equal(f.snapshots.nextDue(), Date.parse(oldest.expiresAt));
+  // Adding a third snapshot for the same site makes cleanup due immediately.
+  const second = await f.upload("snapshot-2");
+  assert.equal(f.snapshots.nextDue(), Math.min(Date.parse(oldest.expiresAt), Date.parse(second.expiresAt)));
+  const latest = await f.upload("snapshot-1");
+  assert(f.snapshots.nextDue()! <= Date.now());
+  await f.snapshots.prune();
+  assert.equal(f.store.snapshot(oldest.snapshotId), undefined);
+  assert.equal(f.snapshots.nextDue(), Math.min(Date.parse(second.expiresAt), Date.parse(latest.expiresAt)));
+  const expiredAt = Math.max(Date.parse(second.expiresAt), Date.parse(latest.expiresAt)) + 1;
   assert(f.snapshots.nextDue(expiredAt)! <= expiredAt);
   const recovered = new BrowserSnapshots(new BrowserStore(f.owner), () => f.bucket);
   await recovered.drivePrune(expiredAt);
-  assert.equal(f.objects.size, 0); assert.equal(f.store.snapshot(snapshot.snapshotId), undefined);
+  assert.equal(f.objects.size, 0); assert.equal(f.store.snapshot(second.snapshotId), undefined); assert.equal(f.store.snapshot(latest.snapshotId), undefined);
   assert.equal(f.store.snapshotCandidates().length, 0); assert.equal(recovered.nextDue(expiredAt), undefined);
   assert.equal(new BrowserSnapshots(f.store, () => undefined).nextDue(expiredAt), undefined);
 });

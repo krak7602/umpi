@@ -50,6 +50,7 @@ export class CodingRuntime {
   private readonly working = new Map<string, Promise<void>>();
   private readonly waiting = new Map<string, Promise<void>>();
   private readonly activityAt = new Map<string, number>();
+  private readonly childrenStopped = new Set<string>();
   constructor(readonly store: CodingStore, private readonly host: CodingRuntimeHost) {}
   wake(): Promise<void> { return this.host.wake(); }
   cloudAvailable(): boolean { return this.host.archive() !== undefined && this.host.cloudAvailable(); }
@@ -127,7 +128,15 @@ export class CodingRuntime {
       else for (const task of this.store.active()) if (task.target === "cloud" && task.status === "queued") this.store.fail(task.taskId, "Model authentication is unavailable; no cloud runner was started.");
     }
     for (const task of this.store.active()) if (task.run && task.status !== "queued" && (!terminal.has(task.status) || !task.run.stoppedAt)) this.launch(task.taskId, () => this.driveTask(task.taskId));
-    if (this.host.subagents) for (const task of this.store.tasks()) if (task.sessionId && task.run && terminal.has(task.status) && task.run.stoppedAt) this.launch(task.taskId, () => this.stopChildren(task));
+    if (this.host.subagents) for (const task of this.store.tasks()) {
+      if (!task.sessionId || !task.run || !terminal.has(task.status) || !task.run.stoppedAt) continue;
+      const runKey = `${task.taskId}:${task.run.runId}`;
+      if (this.childrenStopped.has(runKey)) continue;
+      this.launch(task.taskId, async () => {
+        await this.stopChildren(task);
+        if (!(await this.host.subagents?.active(task.sessionId!, task.run!.runId))) this.childrenStopped.add(runKey);
+      });
+    }
   }
   private client(task: CodingTask): CodingCloudClient {
     const client = task.run && this.host.cloud(task.taskId, task.run.runId);
